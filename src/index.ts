@@ -16,6 +16,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { RuntimeConfigStore, ToolSearchConfigSchema } from './config.ts'
+import { hasTool } from './tools-compat.ts'
 import { ToolSearchEngine } from './engine.ts'
 import { registerBridgeTools, BRIDGE_NAMES, type BridgeDeps } from './bridge.ts'
 import { registerManagementTools, registerSetupSkill, MANAGEMENT_NAMES } from './setup.ts'
@@ -56,7 +57,7 @@ export function apply(ctx: Context, config: ToolSearchConfig): ToolSearchEngine 
     warm: (names, agent) => engine.warmTools(agent, names),
     canCall: (name, agent) => {
       if (BLOCKED_FROM_BRIDGE.has(name)) return false
-      return ctx.tools.get(name, agent) !== undefined
+      return hasTool(ctx.tools as unknown as Parameters<typeof hasTool>[0], name, agent)
     },
   }
   registerBridgeTools(ctx, deps)

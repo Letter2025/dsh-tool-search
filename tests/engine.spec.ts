@@ -424,3 +424,35 @@ describe('setup tools and skill', () => {
     expect(onDisk.scope).toBe('project')
   })
 })
+
+describe('registry seam without schemas()', () => {
+  it('still slims the catalog when the harness exposes getAll() only', async () => {
+    const { ctx, engine } = await harness(baseConfig({ enabled: 'on', core: ['echo_test'] }))
+    registerCatalog(ctx)
+    const seam = ctx.tools as unknown as Record<string, unknown>
+    const before = ctx.tools.schemas()
+    const listing = before.map((schema) => ({ ...schema, output: { schema: { type: 'string' } } }))
+    // dsh 0.2.3 dropped `schemas(scope, toolSet)` and no longer exports
+    // `ResolvedToolSet`; the registry lists the scope's entries through
+    // `getAll(scope)` instead. Shadow both members so this older harness
+    // presents the seam the newer one does.
+    Object.defineProperty(seam, 'schemas', { value: undefined, configurable: true, writable: true })
+    Object.defineProperty(seam, 'getAll', { value: (_scope?: object) => listing, configurable: true, writable: true })
+    try {
+      const assembly = await engine.assemble(
+        { sections: [], contexts: [], tools: before, variables: {} },
+        undefined,
+      )
+      const names = (assembly?.tools ?? []).map(tool => tool.name)
+      expect(names).toContain('echo_test')
+      expect(names).toContain('tool_search')
+      expect(names).not.toContain('filler_01')
+      const manifest = assembly?.contexts.find(context => context.name === MANIFEST_CONTEXT)
+      expect(manifest?.text).toContain('filler_01')
+    } finally {
+      delete seam.schemas
+      delete seam.getAll
+    }
+    expect(typeof (ctx.tools as unknown as { schemas?: unknown }).schemas).toBe('function')
+  })
+})

@@ -3,8 +3,9 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { PromptAssembly, PromptPresentation } from '@deepseek-ai/dsh-system-prompt'
 import type { Session } from '@deepseek-ai/dsh-session'
-import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
+import type { StepToolSet, ToolSourceLike } from './tools-compat.ts'
 import { snapshotCatalog, describeTool, buildCatalogView } from './catalog.ts'
+import { outputSchemaOf, visibleSchemas } from './tools-compat.ts'
 import { FORCED_EAGER } from './groups.ts'
 import { BRIDGE_NAMES } from './bridge.ts'
 import { keywordSearch, searchCatalog } from './matcher.ts'
@@ -84,6 +85,16 @@ export class ToolSearchEngine {
   ) {}
 
   /**
+   * The registry seam, spelled the way the running harness spells it. The
+   * Cordis type follows the harness this package builds against, while a newer
+   * harness replaces `schemas()` with `getAll()`; `tools-compat` resolves
+   * whichever member exists at call time.
+   */
+  private get tools(): ToolSourceLike {
+    return this.ctx.tools as unknown as ToolSourceLike
+  }
+
+  /**
    * Transform one settled assembly: replace `assembly.tools` with the eager
    * core, bridge tools, and warm tools, re-render the `tools:sdk` declarations
    * for that same surface, and append the tiered manifest as a runtime context
@@ -96,7 +107,7 @@ export class ToolSearchEngine {
    * @param scope - the calling agent (or undefined for the global view).
    * @returns the transformed assembly.
    */
-  async assemble(assembly: AssemblySurface, scope: object | undefined, toolSet?: ResolvedToolSet): Promise<AssemblySurface> {
+  async assemble(assembly: AssemblySurface, scope: object | undefined, toolSet?: StepToolSet): Promise<AssemblySurface> {
     // A strict `ptc` scope owns its tool table: `dsh-tools` collapses it to the
     // `run_code` transport and moves every declaration into `tools:sdk`.
     // Replacing the table would delete `run_code` from the prompt, so that path
@@ -111,7 +122,7 @@ export class ToolSearchEngine {
     const agent = agentOf(scope)
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
     const groups = runtime.config.groups ?? []
-    const entries = snapshotCatalog(this.ctx.tools.schemas(agent ?? undefined, toolSet), groups)
+    const entries = snapshotCatalog(visibleSchemas(this.tools, agent ?? undefined, toolSet), groups)
     const eager = await this.eagerNames(agent, entries, runtime.config, transportNamesIn(assembly))
     const deferred = entries.filter(entry => !eager.has(entry.name))
     if (deferred.length === 0) return assembly
@@ -128,7 +139,7 @@ export class ToolSearchEngine {
       forced,
     })
     const disclosure = computeDisclosure(entries, eager, new Set<string>(BRIDGE_NAMES), tier, ptc ? PTC_MANIFEST_HEADER : undefined)
-    const declared = sdkSchemas(disclosure.tools, name => this.ctx.tools.get(name, agent ?? undefined, toolSet)?.output.schema)
+    const declared = sdkSchemas(disclosure.tools, name => outputSchemaOf(this.tools, name, agent ?? undefined, toolSet))
     if (ptc) return withManifest(await applySdkSection(assembly, declared), disclosure.manifest)
     if (!ownsTable) return assembly
     return await applySdkSection(applyDisclosure(assembly as PromptAssembly, disclosure), declared)
@@ -147,7 +158,7 @@ export class ToolSearchEngine {
   async search(query: string, limit: number | undefined, scope: object | undefined): Promise<SearchOutcome> {
     const agent = agentOf(scope)
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
-    const entries = snapshotCatalog(this.ctx.tools.schemas(agent ?? undefined), runtime.config.groups ?? [])
+    const entries = snapshotCatalog(visibleSchemas(this.tools, agent ?? undefined), runtime.config.groups ?? [])
     const eager = await this.eagerNames(agent, entries, runtime.config)
     const deferred = entries.filter(entry => !eager.has(entry.name))
     const bounded = Math.min(Math.max(limit ?? this.config.searchDefaultLimit, 1), this.config.maxSearchLimit)
@@ -185,7 +196,7 @@ export class ToolSearchEngine {
    */
   describe(name: string, scope: object | undefined): { name: string; description: string; parameters: ToolSchema['parameters'] } | undefined {
     const agent = agentOf(scope)
-    const entries = snapshotCatalog(this.ctx.tools.schemas(agent ?? undefined), [])
+    const entries = snapshotCatalog(visibleSchemas(this.tools, agent ?? undefined), [])
     const schema = describeTool(entries, name)
     if (schema !== undefined) this.warmTools(agent, [name])
     return schema
@@ -195,7 +206,7 @@ export class ToolSearchEngine {
   async catalogView(scope: object | undefined): Promise<CatalogView> {
     const agent = agentOf(scope)
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
-    const entries = snapshotCatalog(this.ctx.tools.schemas(agent ?? undefined), runtime.config.groups ?? [])
+    const entries = snapshotCatalog(visibleSchemas(this.tools, agent ?? undefined), runtime.config.groups ?? [])
     const eager = await this.eagerNames(agent, entries, runtime.config)
     const deferredNames = new Set(entries.filter(entry => !eager.has(entry.name)).map(entry => entry.name))
     return buildCatalogView(entries, deferredNames)
