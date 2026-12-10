@@ -113,7 +113,7 @@ afterEach(async () => {
   await rm(home, { recursive: true, force: true })
 })
 
-describe('native tool slimming in modern DSH (0.2.1-rc.3+ / 0.2.2-rc.1)', () => {
+describe('native tool slimming in modern DSH (0.2.1-rc.3+ / 0.2.2-rc.*)', () => {
   it('slims native tool declarations for an agent while providing manifest', async () => {
     const { ctx } = await harness(baseConfig({ enabled: 'on' }))
     registerCatalog(ctx, 10)
@@ -189,5 +189,47 @@ describe('native tool slimming in modern DSH (0.2.1-rc.3+ / 0.2.2-rc.1)', () => 
     // Second assemble: filler_02 is warmed
     const secondAssembly = await ctx.systemPrompt.assemble({ scope: agent })
     expect(secondAssembly.tools.map(t => t.name)).toContain('filler_02')
+  })
+
+  it('re-applies restrictions on late tools/change registrations and stays idempotent', async () => {
+    const { ctx, engine } = await harness(baseConfig({ enabled: 'on' }))
+    registerCatalog(ctx, 3)
+
+    const agent = fakeAgent('late-tool-agent')
+    const restrictSpy = vi.spyOn(ctx.tools, 'restrict')
+
+    // Initial sync establishes the deny set once
+    engine.syncRestrictions(agent)
+    const callsAfterFirst = restrictSpy.mock.calls.length
+    expect(callsAfterFirst).toBe(1)
+
+    // Repeated sync with unchanged catalog/warm set must be an idempotent no-op
+    engine.syncRestrictions(agent)
+    engine.syncRestrictions(agent)
+    expect(restrictSpy.mock.calls.length).toBe(callsAfterFirst)
+
+    // Register a late tool after the scope was initialized
+    ctx.tools.register(filler(99))
+
+    // tools/change should have updated the scope's restriction automatically
+    expect(restrictSpy.mock.calls.length).toBe(callsAfterFirst + 1)
+    const assembly = await ctx.systemPrompt.assemble({ scope: agent })
+    expect(assembly.tools.map(t => t.name)).not.toContain('filler_99')
+    const manifest = assembly.contexts.find(context => context.name === MANIFEST_CONTEXT)
+    expect(manifest?.text).toContain('filler_99')
+  })
+
+  it('logs a one-time warning when host-owned assembly has no scope for manifest delivery', async () => {
+    const { ctx } = await harness(baseConfig({ enabled: 'on' }))
+    registerCatalog(ctx, 5)
+
+    const warnSpy = vi.spyOn(ctx.logger, 'warn')
+    await ctx.systemPrompt.assemble({})
+    await ctx.systemPrompt.assemble({})
+
+    const skippedWarnings = warnSpy.mock.calls.filter(args =>
+      String(args[0]).includes('native slimming and manifest delivery were skipped'),
+    )
+    expect(skippedWarnings.length).toBe(1)
   })
 })

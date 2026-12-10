@@ -74,6 +74,14 @@ export function apply(ctx: Context, config: ToolSearchConfig): ToolSearchEngine 
     engine.disposeScope(agent)
   })
 
+  // Re-apply scoped restrictions when late tools register/unregister; guarded
+  // inside the engine by a deny-signature check and re-entrancy lock.
+  ctx.on('tools/change', () => {
+    if (config.enabled !== 'off') {
+      engine.syncAllScopes()
+    }
+  })
+
   // Transform the settled assembly last so earlier listeners keep their turn;
   // a later-registered listener inside next() may still override this result.
   ctx.on('system-prompt/assemble', async (_assembly, context, next) => {

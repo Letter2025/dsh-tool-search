@@ -43,7 +43,7 @@ DSH 是"一切皆插件"，工具数量随 MCP 服务、社区插件增长。所
 | CallId | `CallId(str)` 品牌函数，从 `@deepseek-ai/dsh-llm` 导入 | `packages/llm/llm/src/brand.ts:38` |
 
 💡 **关于 `tools.restrict()` 与原生工具瘦身**：早期版本中静态 `tools.restrict()` 会导致直接调用时被拒绝为
-`UNKNOWN_TOOL`（"看到却调不动"，PLAN-056 教训）。在新版 DSH（0.2.1-rc.3+ / 0.2.2-rc.1）宿主独占原生工具声明的架构下，
+`UNKNOWN_TOOL`（"看到却调不动"，PLAN-056 教训）。在新版 DSH（0.2.1-rc.3+ / 0.2.2-rc.*）宿主独占原生工具声明的架构下，
 本插件通过**提示词变量前置拦截（`systemPrompt.variable`）**与**作用域级限制（Scoped Restriction）**使宿主收集时仅包含核心工具，
 并在 `tool_call` 执行底层真实工具前执行 **JIT 动态解封（`deps.warm()`）**，彻底解决了“看到调不动”的痛点，
 使原生函数调用（Native Function Calling）与 PTC 代码模式一样享有完备的 Hermes 风格渐进式披露。
