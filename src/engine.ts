@@ -4,6 +4,7 @@ import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { PromptAssembly, PromptPresentation } from '@deepseek-ai/dsh-system-prompt'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
+import { createScope } from '@deepseek-ai/dsh-scope'
 import { snapshotCatalog, describeTool, buildCatalogView } from './catalog.ts'
 import { FORCED_EAGER } from './groups.ts'
 import { BRIDGE_NAMES } from './bridge.ts'
@@ -76,12 +77,136 @@ export class ToolSearchEngine {
   /** Sessions whose preload already ran. */
   private readonly preloadedSessions = new Set<string>()
   private warmSeq = 0
+  private syncing = false
+  private warnedNoScopedTools = false
+  private warnedUndeliveredManifest = false
+  /** Scope → restriction state & disposer. */
+  private readonly scopes = new Map<object, {
+    scopeHandle?: ReturnType<typeof createScope> | undefined
+    disposer?: (() => void) | undefined
+    runtime?: RuntimeFileConfig | undefined
+    denySignature?: string | undefined
+  }>()
 
   constructor(
     private readonly ctx: Context,
     private readonly config: ToolSearchConfig,
     private readonly store: RuntimeConfigStore,
   ) {}
+
+  /**
+   * Ensure a scoped context exists for this scope and its tool restrictions
+   * reflect the current eager and warm sets. Guarded by a deterministic
+   * deny-signature check so repeated calls with an unchanged deny set are no-ops.
+   */
+  syncRestrictions(scope: object | undefined, runtime?: RuntimeFileConfig): void {
+    if (scope === undefined || scope === null) return
+    if (this.config.enabled === 'off') {
+      const state = this.scopes.get(scope)
+      if (state !== undefined) {
+        this.clearRestriction(state)
+      }
+      return
+    }
+
+    const agent = agentOf(scope)
+    let state = this.scopes.get(scope)
+    if (state === undefined) {
+      state = {}
+      this.scopes.set(scope, state)
+    }
+    state.runtime = runtime ?? this.store.resolveSync(this.config.configScope, cwdOf(agent)).config
+    const effectiveRuntime = state.runtime ?? {}
+    const agentCtx = (agent as unknown as { ctx?: Context })?.ctx ?? (scope as unknown as { ctx?: Context })?.ctx
+    let scopedCtx = agentCtx
+    if (scopedCtx === undefined) {
+      if (state.scopeHandle === undefined) {
+        state.scopeHandle = createScope(this.ctx, scope)
+      }
+      scopedCtx = state.scopeHandle.ctx
+    }
+    const scopedTools = ((scopedCtx as unknown as { get?(name: string): unknown }).get?.('tools') ??
+      (scopedCtx as unknown as { tools?: unknown }).tools) as
+      | { restrict(filter: { deny?: string[]; allow?: string[] }): () => void }
+      | undefined
+    if (scopedTools === undefined) {
+      if (!this.warnedNoScopedTools) {
+        this.warnedNoScopedTools = true
+        this.ctx.logger.warn('dsh-tool-search: unable to attach scoped tool restrictions; native tool schemas will not be slimmed')
+      }
+      return
+    }
+    const entries = snapshotCatalog(this.ctx.tools.schemas(undefined), effectiveRuntime.groups ?? [])
+    const forced = this.config.enabled === 'on'
+    if (!forced && entries.length <= this.config.minCatalogSize) {
+      this.clearRestriction(state)
+      return
+    }
+
+    const eager = this.eagerNamesSync(agent, entries, effectiveRuntime)
+    const allRegistered = this.ctx.tools.definitions().map(d => d.name).filter(name => name !== 'run_code')
+    const deferred = allRegistered.filter(name => !eager.has(name))
+
+    const globalNames = new Set(this.ctx.tools.definitions().map(d => d.name))
+    const restrictable = (this.ctx.tools as unknown as { view?(s?: object): { restrictableNames?: Set<string> } }).view?.(scope)?.restrictableNames
+    const validDeny = deferred
+      .filter(name => (restrictable !== undefined ? restrictable.has(name) : globalNames.has(name)) && name !== 'run_code')
+      .sort()
+    const nextSignature = validDeny.join('\0')
+    if (state.denySignature === nextSignature) {
+      return
+    }
+
+    this.syncing = true
+    try {
+      if (state.disposer !== undefined) {
+        state.disposer()
+        state.disposer = undefined
+      }
+      if (validDeny.length > 0) {
+        state.disposer = scopedTools.restrict({ deny: validDeny })
+      }
+      state.denySignature = nextSignature
+    } catch (error) {
+      state.denySignature = undefined
+      this.ctx.logger.warn(`dsh-tool-search: failed to restrict tools: ${errorMessage(error)}`)
+    } finally {
+      this.syncing = false
+    }
+  }
+
+  /** Re-sync restrictions for all tracked scopes (e.g. after late `tools/change` registrations). */
+  syncAllScopes(): void {
+    if (this.syncing) return
+    for (const scopeKey of [...this.scopes.keys()]) {
+      this.syncRestrictions(scopeKey)
+    }
+  }
+
+  private clearRestriction(state: { disposer?: (() => void) | undefined; denySignature?: string | undefined }): void {
+    if (state.disposer === undefined && state.denySignature === undefined) return
+    this.syncing = true
+    try {
+      if (state.disposer !== undefined) {
+        state.disposer()
+        state.disposer = undefined
+      }
+      state.denySignature = undefined
+    } finally {
+      this.syncing = false
+    }
+  }
+
+  /** Dispose scope state when an agent is disposed. */
+  disposeScope(scope: object | undefined): void {
+    if (scope === undefined || scope === null) return
+    const state = this.scopes.get(scope)
+    if (state !== undefined) {
+      this.clearRestriction(state)
+      state.scopeHandle?.dispose()
+      this.scopes.delete(scope)
+    }
+  }
 
   /**
    * Transform one settled assembly: replace `assembly.tools` with the eager
@@ -96,7 +221,7 @@ export class ToolSearchEngine {
    * @param scope - the calling agent (or undefined for the global view).
    * @returns the transformed assembly.
    */
-  async assemble(assembly: AssemblySurface, scope: object | undefined, toolSet?: ResolvedToolSet): Promise<AssemblySurface> {
+  async assemble(assembly: AssemblySurface, scope: object | undefined, _toolSet?: ResolvedToolSet): Promise<AssemblySurface> {
     // A strict `ptc` scope owns its tool table: `dsh-tools` collapses it to the
     // `run_code` transport and moves every declaration into `tools:sdk`.
     // Replacing the table would delete `run_code` from the prompt, so that path
@@ -110,8 +235,11 @@ export class ToolSearchEngine {
     const ownsTable = Array.isArray(assembly.tools)
     const agent = agentOf(scope)
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
+    if (scope !== undefined) {
+      this.syncRestrictions(scope, runtime.config)
+    }
     const groups = runtime.config.groups ?? []
-    const entries = snapshotCatalog(this.ctx.tools.schemas(agent ?? undefined, toolSet), groups)
+    const entries = snapshotCatalog(this.ctx.tools.schemas(undefined), groups)
     const eager = await this.eagerNames(agent, entries, runtime.config, transportNamesIn(assembly))
     const deferred = entries.filter(entry => !eager.has(entry.name))
     if (deferred.length === 0) return assembly
@@ -128,9 +256,18 @@ export class ToolSearchEngine {
       forced,
     })
     const disclosure = computeDisclosure(entries, eager, new Set<string>(BRIDGE_NAMES), tier, ptc ? PTC_MANIFEST_HEADER : undefined)
-    const declared = sdkSchemas(disclosure.tools, name => this.ctx.tools.get(name, agent ?? undefined, toolSet)?.output.schema)
+    const declared = sdkSchemas(disclosure.tools, name => this.ctx.tools.get(name, undefined)?.output.schema)
     if (ptc) return withManifest(await applySdkSection(assembly, declared), disclosure.manifest)
-    if (!ownsTable) return assembly
+    if (!ownsTable) {
+      if (scope === undefined) {
+        if (!this.warnedUndeliveredManifest) {
+          this.warnedUndeliveredManifest = true
+          this.ctx.logger.warn('dsh-tool-search: host owns the native tool table and assemble was called without a scope; native slimming and manifest delivery were skipped')
+        }
+        return assembly
+      }
+      return withManifest(assembly, disclosure.manifest)
+    }
     return await applySdkSection(applyDisclosure(assembly as PromptAssembly, disclosure), declared)
   }
 
@@ -147,7 +284,7 @@ export class ToolSearchEngine {
   async search(query: string, limit: number | undefined, scope: object | undefined): Promise<SearchOutcome> {
     const agent = agentOf(scope)
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
-    const entries = snapshotCatalog(this.ctx.tools.schemas(agent ?? undefined), runtime.config.groups ?? [])
+    const entries = snapshotCatalog(this.ctx.tools.schemas(undefined), runtime.config.groups ?? [])
     const eager = await this.eagerNames(agent, entries, runtime.config)
     const deferred = entries.filter(entry => !eager.has(entry.name))
     const bounded = Math.min(Math.max(limit ?? this.config.searchDefaultLimit, 1), this.config.maxSearchLimit)
@@ -185,7 +322,7 @@ export class ToolSearchEngine {
    */
   describe(name: string, scope: object | undefined): { name: string; description: string; parameters: ToolSchema['parameters'] } | undefined {
     const agent = agentOf(scope)
-    const entries = snapshotCatalog(this.ctx.tools.schemas(agent ?? undefined), [])
+    const entries = snapshotCatalog(this.ctx.tools.schemas(undefined), [])
     const schema = describeTool(entries, name)
     if (schema !== undefined) this.warmTools(agent, [name])
     return schema
@@ -195,7 +332,7 @@ export class ToolSearchEngine {
   async catalogView(scope: object | undefined): Promise<CatalogView> {
     const agent = agentOf(scope)
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
-    const entries = snapshotCatalog(this.ctx.tools.schemas(agent ?? undefined), runtime.config.groups ?? [])
+    const entries = snapshotCatalog(this.ctx.tools.schemas(undefined), runtime.config.groups ?? [])
     const eager = await this.eagerNames(agent, entries, runtime.config)
     const deferredNames = new Set(entries.filter(entry => !eager.has(entry.name)).map(entry => entry.name))
     return buildCatalogView(entries, deferredNames)
@@ -225,6 +362,10 @@ export class ToolSearchEngine {
     const path = await this.store.write(target, cwdOf(agent), next)
     this.warm.clear()
     this.preloadedSessions.clear()
+    for (const state of this.scopes.values()) {
+      state.runtime = undefined
+    }
+    this.syncAllScopes()
     return {
       path,
       scope: target,
@@ -263,12 +404,29 @@ export class ToolSearchEngine {
       if (oldest === undefined) break
       set.delete(oldest)
     }
+    if (agent !== undefined) {
+      this.syncRestrictions(agent)
+      for (const [scopeKey] of this.scopes) {
+        if (agentOf(scopeKey)?.session.id === session.id) {
+          this.syncRestrictions(scopeKey)
+        }
+      }
+    }
   }
 
   /** The names of a session's warm tools, in warm order (oldest first). */
   warmNamesFor(agent: Agent | undefined): readonly string[] {
     if (agent === undefined) return []
     return [...(this.warm.get(agent.session.id) ?? new Map<string, number>()).keys()]
+  }
+
+  private eagerNamesSync(
+    agent: Agent | undefined,
+    _entries: readonly CatalogEntry[],
+    runtime: RuntimeFileConfig,
+    transport: readonly string[] = [],
+  ): Set<string> {
+    return new Set<string>([...this.config.core, ...(runtime.core ?? []), ...FORCED_EAGER, ...transport, ...this.warmNamesFor(agent)])
   }
 
   private async eagerNames(
