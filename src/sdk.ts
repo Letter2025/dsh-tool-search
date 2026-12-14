@@ -40,11 +40,17 @@ export type SdkRenderers = {
 /**
  * Harness packages that have carried the PTC generators, newest first.
  * `@deepseek-ai/dsh-tools` stopped exporting them in dsh 0.2.1-rc.3, where the
- * PTC executor package took them over. Either package is missing from some
- * installations — the executor package is not published for every harness
- * version — so a static import of either one breaks the other.
+ * PTC executor package took them over; dsh 0.3.0 renamed that package to
+ * `@deepseek-ai/dsh-tool-registry-ptc`, so both names are candidates. Either
+ * package is missing from some installations — the registry package is not
+ * published for every harness version — so a static import of either one
+ * breaks the other.
  */
-const SDK_RENDERER_PACKAGES = ['@deepseek-ai/dsh-tool-executor-ptc', '@deepseek-ai/dsh-tools'] as const
+const SDK_RENDERER_PACKAGES = [
+  '@deepseek-ai/dsh-tool-registry-ptc',
+  '@deepseek-ai/dsh-tool-executor-ptc',
+  '@deepseek-ai/dsh-tools',
+] as const
 
 let resolved: Promise<SdkRenderers> | undefined
 

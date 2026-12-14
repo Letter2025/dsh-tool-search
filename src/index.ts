@@ -1,20 +1,23 @@
 /**
  * dsh-tool-search: Hermes-style tool search & slimming for DeepSeek Harness.
  *
- * When the model-visible tool catalog is large, the `system-prompt/assemble`
- * waterfall replaces the visible tool schemas with three bridge tools
- * (`tool_search` / `tool_describe` / `tool_call`) plus a tiered grouped
- * manifest; long-tail tools are discovered through a configured rerank model
- * and invoked by real name through `ctx.tools.execute`, so approvals, guards,
- * and session events all reference the underlying tool. Core tools stay
- * eager. Tool groups, the rerank matcher, and optional preload live in a
- * runtime config file (`~/.dsh/dsh-tool-search.json` or
+ * When the model-visible tool catalog is large, the plugin narrows each agent's
+ * scope to three bridge tools (`tool_search` / `tool_describe` / `tool_call`)
+ * plus its core and warm tools, and appends a tiered grouped manifest through
+ * the `system-prompt/assemble` waterfall. Tool declarations belong to the
+ * host's per-agent tool provider, so the narrowing is a scope restriction
+ * rather than a replaced assembly table. Long-tail tools are discovered through
+ * a configured rerank model and invoked by real name through `ctx.tools.execute`,
+ * so approvals, guards, and session events all reference the underlying tool.
+ * Core tools stay eager. Tool groups, the rerank matcher, and optional preload
+ * live in a runtime config file (`~/.dsh/dsh-tool-search.json` or
  * `<workspace>/.dsh/dsh-tool-search.json`) that the bundled
  * `tool-slimmer-setup` skill writes after conversational setup.
  * @module dsh-tool-search
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { RuntimeConfigStore, ToolSearchConfigSchema } from './config.ts'
 import { ToolSearchEngine } from './engine.ts'
 import { registerBridgeTools, BRIDGE_NAMES, type BridgeDeps } from './bridge.ts'
@@ -32,8 +35,9 @@ export const Config = ToolSearchConfigSchema
 const BLOCKED_FROM_BRIDGE = new Set<string>([...BRIDGE_NAMES, ...MANAGEMENT_NAMES, 'skill', PTC_TRANSPORT_TOOL])
 
 /**
- * Apply the plugin: register the assemble waterfall transform, the three
- * bridge tools, the setup/management tools, and the onboarding skill.
+ * Apply the plugin: register the assemble waterfall transform, mount the
+ * agent tool restrictions that hide deferred tools, the three bridge tools, the
+ * setup/management tools, and the onboarding skill.
  * @param ctx - the plugin context.
  * @param config - validated static tuning from cordis.yml.
  * @returns the engine instance (usable by the runtime and tests).
@@ -47,17 +51,38 @@ export function apply(ctx: Context, config: ToolSearchConfig): ToolSearchEngine 
   ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
     const settled = await next()
     if (config.enabled === 'off') return settled
-    return engine.assemble(settled, context.scope, context.toolSet)
+    return engine.assemble(settled, context.scope)
+  })
+
+  // Declarations come from the host's per-agent provider, so the surface is
+  // narrowed on each agent's own scope and rebuilt whenever that scope's tools
+  // or the plugin's warm set change.
+  const mount = (agent: Agent): void => {
+    void engine.mountAgent(agent).catch((error: unknown) => {
+      ctx.logger.warn(`dsh-tool-search: could not mount agent tools: ${error instanceof Error ? error.message : String(error)}`)
+    })
+  }
+  ctx.on('agent/created', ({ agent }) => {
+    mount(agent)
+    return undefined
+  }, { global: true })
+  ctx.on('agent/disposed', ({ agent }) => { engine.unmountAgent(agent) }, { global: true })
+  ctx.on('tools/change', () => {
+    void engine.refreshAgents().catch(() => undefined)
   })
 
   const deps: BridgeDeps = {
     search: (query, limit, agent) => engine.search(query, limit, agent),
     describe: (name, agent) => engine.describe(name, agent),
-    warm: (names, agent) => engine.warmTools(agent, names),
+    warm: async (names, agent) => {
+      engine.warmTools(agent, names)
+      await engine.syncWarm(agent)
+    },
     canCall: (name, agent) => {
       if (BLOCKED_FROM_BRIDGE.has(name)) return false
-      return ctx.tools.get(name, agent) !== undefined
+      return engine.knowsTool(name, agent)
     },
+    expose: (agent, run) => engine.withDeferredVisible(agent, run),
   }
   registerBridgeTools(ctx, deps)
   registerManagementTools(ctx, engine)

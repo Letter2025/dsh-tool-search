@@ -3,13 +3,12 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { PromptAssembly, PromptPresentation } from '@deepseek-ai/dsh-system-prompt'
 import type { Session } from '@deepseek-ai/dsh-session'
-import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
 import { snapshotCatalog, describeTool, buildCatalogView } from './catalog.ts'
 import { FORCED_EAGER } from './groups.ts'
 import { BRIDGE_NAMES } from './bridge.ts'
 import { keywordSearch, searchCatalog } from './matcher.ts'
 import { RuntimeConfigStore } from './config.ts'
-import { applyDisclosure, budgetFor, computeDisclosure, computeTier, withManifest } from './disclosure.ts'
+import { applyDisclosure, budgetFor, computeDisclosure, computeTier, withManifest, type DisclosureResult } from './disclosure.ts'
 import { isPtcOnlyAssembly, transportNamesIn } from './ptc.ts'
 import { applySdkSection, PTC_MANIFEST_HEADER, sdkSchemas } from './sdk.ts'
 import { estimateTokens } from './catalog.ts'
@@ -19,6 +18,7 @@ import type {
   CatalogView,
   RuntimeFileConfig,
   SearchOutcome,
+  ToolGroupSpec,
   ToolSearchConfig,
   UpdateConfigInput,
   UpdateConfigResult,
@@ -70,11 +70,57 @@ function cwdOf(agent: Agent | undefined): string | undefined {
  */
 type AssemblySurface = PromptPresentation & { tools?: ToolSchema[] }
 
+/** One assembly's slimming decision: what the model may call, and its catalog text. */
+interface DisclosureDecision {
+  /** The surface the model should see (eager tools, bridges, manifest). */
+  readonly disclosure: DisclosureResult
+  /** Every tool name the decision keeps directly callable. */
+  readonly allowed: Set<string>
+}
+
+/** One mounted agent's installed restriction and the names it denies. */
+interface ToolMount {
+  /** Lifts the restriction; the exact disposer the registry returned. */
+  readonly dispose: () => void
+  /** Deferred tool names this mount hides from the agent's declarations. */
+  readonly deny: readonly string[]
+}
+
+/**
+ * Whether an installed deny list already matches a freshly computed one.
+ * @param current - the installed list, if a restriction is mounted.
+ * @param next - the list the caller is about to install.
+ * @returns true when both hold the same names.
+ */
+function sameNames(current: readonly string[] | undefined, next: readonly string[]): boolean {
+  if (current === undefined || current.length !== next.length) return false
+  const installed = new Set(current)
+  return next.every(name => installed.has(name))
+}
+
 export class ToolSearchEngine {
   /** Session id → tool name → last-use sequence (warm set, LRU-bounded). */
   private readonly warm = new Map<string, Map<string, number>>()
   /** Sessions whose preload already ran. */
   private readonly preloadedSessions = new Set<string>()
+  /**
+   * Mounted agents whose deferred tools are restricted away. Tool declarations
+   * belong to the host's per-agent provider, so hiding a tool is a restriction
+   * on the agent's own scope rather than a rewrite of the assembly table.
+   */
+  private readonly mounts = new Map<Agent, ToolMount>()
+  /**
+   * Full catalog rows per mounted agent, captured before that agent's
+   * restriction lands. Restrictions narrow every scoped read, so a mounted
+   * agent's catalog is only readable here.
+   */
+  private readonly mountedRows = new Map<Agent, CatalogEntry[]>()
+  /**
+   * Nesting depth of the engine's own `restrict()` and disposer calls. The
+   * registry emits `tools/change` for a scoped restriction change, so a refresh
+   * started from that event must not re-enter while the engine is the producer.
+   */
+  private quiet = 0
   private warmSeq = 0
 
   constructor(
@@ -84,54 +130,72 @@ export class ToolSearchEngine {
   ) {}
 
   /**
-   * Transform one settled assembly: replace `assembly.tools` with the eager
-   * core, bridge tools, and warm tools, re-render the `tools:sdk` declarations
-   * for that same surface, and append the tiered manifest as a runtime context
+   * Mount one agent: capture its full catalog and install the deny restriction
+   * that keeps long-tail tools out of its declarations.
+   * @param agent - the agent whose scope carries the restriction.
+   */
+  async mountAgent(agent: Agent): Promise<void> {
+    await this.remount(agent)
+  }
+
+  /**
+   * Lift one agent's restriction and forget its catalog snapshot.
+   * @param agent - the disposed agent.
+   */
+  unmountAgent(agent: Agent): void {
+    this.clearRestriction(agent)
+    this.mountedRows.delete(agent)
+  }
+
+  /** Re-read every mounted agent's catalog and reinstall its restriction. */
+  async refreshAgents(): Promise<void> {
+    if (this.quiet > 0) return
+    for (const agent of [...this.mountedRows.keys()]) await this.remount(agent)
+  }
+
+  /**
+   * Transform one settled assembly: re-render the `tools:sdk` declarations for
+   * the disclosed surface and append the tiered manifest as a runtime context
    * (sections may be clobbered by a complete prompt; contexts survive). A strict
    * `ptc` scope keeps its collapsed tool table — the `run_code` transport — and
-   * is slimmed through the SDK section instead. Tier 0 returns the assembly
-   * untouched. Idempotent: the catalog is re-read from the registry on every
-   * call.
+   * is slimmed through the SDK section instead. A caller that supplies its own
+   * table also gets it narrowed, but the harness owns native declarations: the
+   * mounted agent-level restriction is what actually hides deferred tools.
+   * Tier 0 returns the assembly untouched.
    * @param assembly - the settled assembly from the waterfall chain.
    * @param scope - the calling agent (or undefined for the global view).
    * @returns the transformed assembly.
    */
-  async assemble(assembly: AssemblySurface, scope: object | undefined, toolSet?: ResolvedToolSet): Promise<AssemblySurface> {
+  async assemble(assembly: AssemblySurface, scope: object | undefined): Promise<AssemblySurface> {
     // A strict `ptc` scope owns its tool table: `dsh-tools` collapses it to the
     // `run_code` transport and moves every declaration into `tools:sdk`.
     // Replacing the table would delete `run_code` from the prompt, so that path
     // keeps the table and slims the declarations instead.
     const ptc = isPtcOnlyAssembly(assembly)
-    // From dsh 0.2.1-rc.3 the waterfall receives the presentation alone and the
-    // host appends its own tool table afterwards, so a scope without a table of
-    // its own keeps the declarations it was given: only the sections and
-    // contexts this hook returns are authoritative, and a table rewrite is a
-    // silent no-op the plugin must not rely on.
+    // The waterfall receives the presentation alone; the host's tool provider
+    // appends the declarations afterwards, so a table rewrite never reaches the
+    // prompt. Restricting the agent's scope is the path that does.
     const ownsTable = Array.isArray(assembly.tools)
     const agent = agentOf(scope)
+    // A scope the plugin did not mount keeps the surface the host built for it:
+    // no restriction is installed there, so a manifest would list tools the
+    // model can already call directly.
+    const mounted = agent !== undefined && this.mounts.has(agent)
+    if (!ownsTable && !mounted) return assembly
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
     const groups = runtime.config.groups ?? []
-    const entries = snapshotCatalog(this.ctx.tools.schemas(agent ?? undefined, toolSet), groups)
-    const eager = await this.eagerNames(agent, entries, runtime.config, transportNamesIn(assembly))
-    const deferred = entries.filter(entry => !eager.has(entry.name))
-    if (deferred.length === 0) return assembly
-    const forced = this.config.enabled === 'on'
-    if (!forced && entries.length <= this.config.minCatalogSize) return assembly
-    const budget = budgetFor(this.config.thresholdPct, this.config.contextWindow, this.config.listingMaxTokens)
-    const tier = computeTier({
-      catalogSize: entries.length,
-      deferredSize: deferred.length,
-      manifestTokens: estimateTokens(buildGroupedManifest(deferred, 'full')),
-      namesOnlyTokens: estimateTokens(buildGroupedManifest(deferred, 'names')),
-      budget,
-      minCatalogSize: this.config.minCatalogSize,
-      forced,
-    })
-    const disclosure = computeDisclosure(entries, eager, new Set<string>(BRIDGE_NAMES), tier, ptc ? PTC_MANIFEST_HEADER : undefined)
-    const declared = sdkSchemas(disclosure.tools, name => this.ctx.tools.get(name, agent ?? undefined, toolSet)?.output.schema)
-    if (ptc) return withManifest(await applySdkSection(assembly, declared), disclosure.manifest)
-    if (!ownsTable) return assembly
-    return await applySdkSection(applyDisclosure(assembly as PromptAssembly, disclosure), declared)
+    const entries = this.catalogFor(agent, groups)
+    const transport = transportNamesIn(assembly)
+    const decision = await this.decide(agent, entries, runtime.config, transport, ptc ? PTC_MANIFEST_HEADER : undefined)
+    if (decision === undefined) {
+      this.clearRestriction(agent)
+      return assembly
+    }
+    this.installRestriction(agent, entries, decision.allowed)
+    const declared = sdkSchemas(decision.disclosure.tools, name => this.ctx.tools.get(name, agent)?.output.schema)
+    if (ptc) return withManifest(await applySdkSection(assembly, declared), decision.disclosure.manifest)
+    if (!ownsTable) return withManifest(assembly, decision.disclosure.manifest)
+    return await applySdkSection(applyDisclosure(assembly as PromptAssembly, decision.disclosure), declared)
   }
 
   /**
@@ -147,7 +211,7 @@ export class ToolSearchEngine {
   async search(query: string, limit: number | undefined, scope: object | undefined): Promise<SearchOutcome> {
     const agent = agentOf(scope)
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
-    const entries = snapshotCatalog(this.ctx.tools.schemas(agent ?? undefined), runtime.config.groups ?? [])
+    const entries = this.catalogFor(agent, runtime.config.groups ?? [])
     const eager = await this.eagerNames(agent, entries, runtime.config)
     const deferred = entries.filter(entry => !eager.has(entry.name))
     const bounded = Math.min(Math.max(limit ?? this.config.searchDefaultLimit, 1), this.config.maxSearchLimit)
@@ -185,7 +249,7 @@ export class ToolSearchEngine {
    */
   describe(name: string, scope: object | undefined): { name: string; description: string; parameters: ToolSchema['parameters'] } | undefined {
     const agent = agentOf(scope)
-    const entries = snapshotCatalog(this.ctx.tools.schemas(agent ?? undefined), [])
+    const entries = this.catalogFor(agent, [])
     const schema = describeTool(entries, name)
     if (schema !== undefined) this.warmTools(agent, [name])
     return schema
@@ -195,10 +259,59 @@ export class ToolSearchEngine {
   async catalogView(scope: object | undefined): Promise<CatalogView> {
     const agent = agentOf(scope)
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
-    const entries = snapshotCatalog(this.ctx.tools.schemas(agent ?? undefined), runtime.config.groups ?? [])
+    const entries = this.catalogFor(agent, runtime.config.groups ?? [])
     const eager = await this.eagerNames(agent, entries, runtime.config)
     const deferredNames = new Set(entries.filter(entry => !eager.has(entry.name)).map(entry => entry.name))
     return buildCatalogView(entries, deferredNames)
+  }
+
+  /**
+   * Whether a tool is part of the model's catalog, deferred or eager. A denied
+   * tool stays in the catalog and reachable through `tool_call` even though the
+   * agent's declarations no longer carry it.
+   * @param name - the tool name to look up.
+   * @param scope - the calling agent.
+   * @returns true when the name belongs to the catalog.
+   */
+  knowsTool(name: string, scope: object | undefined): boolean {
+    return this.catalogFor(agentOf(scope), []).some(entry => entry.name === name)
+  }
+
+  /**
+   * Run a deferred tool with the agent's restriction lifted, so `tool_call` can
+   * dispatch a tool this agent's declarations do not carry. The restriction is
+   * reinstalled even when the call throws.
+   * @param agent - the agent owning the restriction; with none, `run` is called directly.
+   * @param run - the dispatch to perform.
+   * @returns whatever `run` returns.
+   */
+  async withDeferredVisible<T>(agent: Agent | undefined, run: () => Promise<T>): Promise<T> {
+    const mount = agent === undefined ? undefined : this.mounts.get(agent)
+    if (agent === undefined || mount === undefined) return run()
+    this.clearRestriction(agent)
+    try {
+      return await run()
+    } finally {
+      this.restoreRestriction(agent, mount.deny)
+    }
+  }
+
+  /**
+   * Reapply the mounted restriction after a warm-set change, so the next model
+   * step's declarations carry the newly warm tools.
+   * @param agent - the agent whose warm set changed.
+   */
+  async syncWarm(agent: Agent | undefined): Promise<void> {
+    if (agent === undefined) return
+    const rows = this.mountedRows.get(agent)
+    if (rows === undefined) return
+    const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
+    const decision = await this.decide(agent, rows, runtime.config)
+    if (decision === undefined) {
+      this.clearRestriction(agent)
+      return
+    }
+    this.installRestriction(agent, rows, decision.allowed)
   }
 
   /**
@@ -225,6 +338,7 @@ export class ToolSearchEngine {
     const path = await this.store.write(target, cwdOf(agent), next)
     this.warm.clear()
     this.preloadedSessions.clear()
+    await this.refreshAgents()
     return {
       path,
       scope: target,
@@ -279,6 +393,122 @@ export class ToolSearchEngine {
   ): Promise<Set<string>> {
     const preload = await this.preloadNames(agent, entries, runtime)
     return new Set<string>([...this.config.core, ...(runtime.core ?? []), ...FORCED_EAGER, ...transport, ...this.warmNamesFor(agent), ...preload])
+  }
+
+  /**
+   * The catalog rows for one agent. A mounted agent reads its snapshot: the
+   * installed restriction narrows every scoped registry read, so the full list
+   * survives only in `mountedRows`.
+   * @param agent - the calling agent, or undefined for the global view.
+   * @param groups - configured groups used to annotate each row.
+   * @returns catalog rows in registry order.
+   */
+  private catalogFor(agent: Agent | undefined, groups: readonly ToolGroupSpec[]): readonly CatalogEntry[] {
+    if (agent !== undefined) {
+      const cached = this.mountedRows.get(agent)
+      if (cached !== undefined) return cached
+    }
+    return snapshotCatalog(this.ctx.tools.getAll(agent), groups)
+  }
+
+  /**
+   * Re-read one agent's catalog and reinstall its restriction. The installed
+   * restriction is lifted first so the read sees the unrestricted registry.
+   * @param agent - the agent to remount.
+   */
+  private async remount(agent: Agent): Promise<void> {
+    this.clearRestriction(agent)
+    const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
+    const rows = snapshotCatalog(this.ctx.tools.getAll(agent), runtime.config.groups ?? [])
+    this.mountedRows.set(agent, rows)
+    const decision = await this.decide(agent, rows, runtime.config)
+    if (decision === undefined) return
+    this.installRestriction(agent, rows, decision.allowed)
+  }
+
+  /**
+   * Decide one agent's disclosed surface, or nothing when the catalog is small
+   * enough to keep whole.
+   * @param agent - the calling agent.
+   * @param entries - the full catalog rows.
+   * @param runtime - the resolved runtime config file.
+   * @param transport - tool names the collapsed table already carries.
+   * @param header - manifest framing header; defaults to the native one.
+   * @returns the decision, or undefined when the surface stays untouched.
+   */
+  private async decide(
+    agent: Agent | undefined,
+    entries: readonly CatalogEntry[],
+    runtime: RuntimeFileConfig,
+    transport: readonly string[] = [],
+    header?: string,
+  ): Promise<DisclosureDecision | undefined> {
+    if (this.config.enabled === 'off') return undefined
+    const eager = await this.eagerNames(agent, entries, runtime, transport)
+    const deferred = entries.filter(entry => !eager.has(entry.name))
+    if (deferred.length === 0) return undefined
+    const forced = this.config.enabled === 'on'
+    if (!forced && entries.length <= this.config.minCatalogSize) return undefined
+    const budget = budgetFor(this.config.thresholdPct, this.config.contextWindow, this.config.listingMaxTokens)
+    const tier = computeTier({
+      catalogSize: entries.length,
+      deferredSize: deferred.length,
+      manifestTokens: estimateTokens(buildGroupedManifest(deferred, 'full')),
+      namesOnlyTokens: estimateTokens(buildGroupedManifest(deferred, 'names')),
+      budget,
+      minCatalogSize: this.config.minCatalogSize,
+      forced,
+    })
+    if (tier === 0) return undefined
+    return {
+      disclosure: computeDisclosure(entries, eager, new Set<string>(BRIDGE_NAMES), tier, header),
+      allowed: eager,
+    }
+  }
+
+  /**
+   * Deny this agent's deferred tools on its own scope. Only tools registered on
+   * the global registry are denied: a tool another plugin adds to this agent's
+   * own scope belongs to that plugin and stays visible.
+   * @param agent - the agent whose declarations narrow.
+   * @param rows - the agent's full catalog rows.
+   * @param allowed - the names the decision keeps callable.
+   */
+  private installRestriction(agent: Agent | undefined, rows: readonly CatalogEntry[], allowed: ReadonlySet<string>): void {
+    if (agent === undefined || !this.mountedRows.has(agent)) return
+    const global = new Set(this.ctx.tools.getAll().map(tool => tool.name))
+    const deny = rows.filter(entry => !allowed.has(entry.name) && global.has(entry.name)).map(entry => entry.name)
+    // An assembly runs every step; an unchanged deny set must not churn the
+    // registry (each change emits `tools/change` to every listener).
+    if (sameNames(this.mounts.get(agent)?.deny, deny)) return
+    this.clearRestriction(agent)
+    if (deny.length === 0) return
+    this.restoreRestriction(agent, deny)
+  }
+
+  /** Install one deny restriction for an agent, replacing any prior one. */
+  private restoreRestriction(agent: Agent, deny: readonly string[]): void {
+    this.clearRestriction(agent)
+    this.quiet += 1
+    try {
+      this.mounts.set(agent, { dispose: agent.ctx.tools.restrict({ deny: [...deny] }), deny })
+    } finally {
+      this.quiet -= 1
+    }
+  }
+
+  /** Lift this agent's restriction, if one is installed. */
+  private clearRestriction(agent: Agent | undefined): void {
+    if (agent === undefined) return
+    const mount = this.mounts.get(agent)
+    if (mount === undefined) return
+    this.mounts.delete(agent)
+    this.quiet += 1
+    try {
+      mount.dispose()
+    } finally {
+      this.quiet -= 1
+    }
   }
 
   private async preloadNames(agent: Agent | undefined, entries: readonly CatalogEntry[], runtime: RuntimeFileConfig): Promise<string[]> {

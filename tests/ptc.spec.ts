@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
+import type { AssembledSection, PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
 import { isPtcOnlyAssembly, PTC_TRANSPORT_TOOL, transportNamesIn } from '../src/ptc.ts'
+
+function section(name: string, text: string): AssembledSection {
+  return { name, text, order: 0 }
+}
 
 function assembly(overrides: Partial<PromptAssembly> = {}): PromptAssembly {
   return {
@@ -8,6 +12,7 @@ function assembly(overrides: Partial<PromptAssembly> = {}): PromptAssembly {
     contexts: [],
     tools: [],
     variables: {},
+    systemUpdates: () => [],
     ...overrides,
   }
 }
@@ -16,11 +21,11 @@ const RUN_CODE_SCHEMA = { name: PTC_TRANSPORT_TOOL, description: 'execute a prog
 
 describe('isPtcOnlyAssembly', () => {
   it('recognizes a scope whose collapse section carries the rule', () => {
-    expect(isPtcOnlyAssembly(assembly({ sections: [{ name: 'tools:ptc-only', text: '`run_code` is the only tool you can call directly' }] }))).toBe(true)
+    expect(isPtcOnlyAssembly(assembly({ sections: [section('tools:ptc-only', '`run_code` is the only tool you can call directly')] }))).toBe(true)
   })
 
   it('treats an empty collapse section as native or both', () => {
-    expect(isPtcOnlyAssembly(assembly({ sections: [{ name: 'tools:ptc-only', text: '' }] }))).toBe(false)
+    expect(isPtcOnlyAssembly(assembly({ sections: [section('tools:ptc-only', '')] }))).toBe(false)
     expect(isPtcOnlyAssembly(assembly())).toBe(false)
   })
 })

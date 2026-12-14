@@ -5,8 +5,10 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import { apply as applyNativeExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -14,6 +16,7 @@ import { apply } from '../src/index.ts'
 import { RUNTIME_FILE, userConfigPath } from '../src/config.ts'
 import { MANIFEST_CONTEXT } from '../src/disclosure.ts'
 import type { ToolSearchConfig } from '../src/types.ts'
+import type { ToolSearchEngine } from '../src/engine.ts'
 
 const realDshHome = process.env.DSH_HOME
 let home: string
@@ -37,11 +40,23 @@ function baseConfig(overrides: Partial<ToolSearchConfig> = {}): ToolSearchConfig
 
 async function harness(cfg: ToolSearchConfig = baseConfig()) {
   const ctx = new Context()
+  // Mount order matters: each plugin below injects the one above it.
+  await ctx.plugin(PersistedSessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  applyNativeExecutor(ctx)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(SkillRegistry)
-  const engine = apply(ctx, cfg)
+  // dsh 0.3.0 gates service access behind `inject`, so the plugin is mounted as
+  // an injected plugin rather than called as a bare `apply(ctx, cfg)`.
+  let engine: ToolSearchEngine | undefined
+  await ctx.plugin(Object.assign(
+    (plugin: Context) => {
+      engine = apply(plugin, cfg)
+    },
+    { inject: ['tools', 'skills'] },
+  ))
+  if (engine === undefined) throw new Error('dsh-tool-search did not apply')
   return { ctx, engine }
 }
 
@@ -85,6 +100,32 @@ function fakeAgent(id = 'warm-session', cwd?: string): Agent {
   } as unknown as Agent
 }
 
+/** Restrictions a fake agent was asked to install, plus how often they were lifted. */
+interface MountLog {
+  readonly denies: string[][]
+  lifts: number
+}
+
+/** A fake agent that records the tool restrictions the engine installs on it. */
+function mountableAgent(id = 'mounted-session', onRestrict?: () => void): { agent: Agent; log: MountLog } {
+  const log: MountLog = { denies: [], lifts: 0 }
+  const agent = {
+    session: { header: { id: SessionId(id) }, id: SessionId(id) },
+    ctx: {
+      tools: {
+        restrict: (filter: { deny?: readonly string[] }) => {
+          log.denies.push([...(filter.deny ?? [])])
+          onRestrict?.()
+          return () => {
+            log.lifts += 1
+          }
+        },
+      },
+    },
+  } as unknown as Agent
+  return { agent, log }
+}
+
 beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), 'dsh-tool-search-engine-'))
   process.env.DSH_HOME = home
@@ -102,7 +143,7 @@ describe('plugin assembly transform', () => {
   it('leaves native tool schemas to the host-owned tool provider', async () => {
     const { ctx } = await harness()
     registerCatalog(ctx)
-    const expected = ctx.tools.schemas().map(tool => tool.name)
+    const expected = ctx.tools.getAll().map(tool => tool.name)
     const assembly = await ctx.systemPrompt.assemble()
     const names = assembly.tools.map(tool => tool.name)
     expect(names).toEqual(expect.arrayContaining(expected))
@@ -133,8 +174,8 @@ describe('plugin assembly transform', () => {
     const sdkText = ['## Writing code for run_code', '```ts', 'interface ToolArgsMap {', '  echo_test: { text: string };', '  filler_01: {  };', '}', '```'].join('\n')
     const assembly = {
       sections: [
-        { name: 'tools:ptc-only', text: '`run_code` is the only tool you can call directly' },
-        { name: 'tools:sdk', text: sdkText },
+        { name: 'tools:ptc-only', text: '`run_code` is the only tool you can call directly', order: 1 },
+        { name: 'tools:sdk', text: sdkText, order: 2 },
       ],
       contexts: [],
       tools: [{ name: 'run_code', description: 'execute a program', parameters: { type: 'object', properties: {} } }],
@@ -155,10 +196,9 @@ describe('plugin assembly transform', () => {
   it('returns a presentation-only assembly untouched', async () => {
     const { ctx, engine } = await harness(baseConfig({ enabled: 'on' }))
     registerCatalog(ctx)
-    // From dsh 0.2.1-rc.3 the waterfall receives the presentation alone and the
-    // host appends its own tool table afterwards, so a table rewrite never
-    // reaches the prompt. Rewriting anyway would report a slimming that did not
-    // happen, and reading the table would throw on a scope that has none.
+    // A scope the plugin never mounted keeps the surface the host built for it:
+    // the host's provider appends the declarations, so a manifest would list
+    // tools the model can already call directly.
     const presentation = {
       sections: [
         { name: 'tools:sdk', text: ['## Writing code for run_code', '```ts', 'interface ToolArgsMap {', '  echo_test: { text: string };', '}', '```'].join('\n') },
@@ -173,6 +213,8 @@ describe('plugin assembly transform', () => {
   it('slims the declarations of a presentation-only strict PTC scope', async () => {
     const { ctx, engine } = await harness(baseConfig({ enabled: 'on' }))
     registerCatalog(ctx)
+    const { agent } = mountableAgent()
+    await engine.mountAgent(agent)
     const presentation = {
       sections: [
         { name: 'tools:ptc-only', text: '`run_code` is the only tool you can call directly' },
@@ -181,7 +223,7 @@ describe('plugin assembly transform', () => {
       contexts: [],
       variables: {},
     }
-    const result = await engine.assemble(presentation as unknown as Parameters<typeof engine.assemble>[0], undefined)
+    const result = await engine.assemble(presentation as unknown as Parameters<typeof engine.assemble>[0], agent)
     const sdk = result.sections.find(section => section.name === 'tools:sdk')
     expect(sdk?.text).toContain('tool_search')
     expect(sdk?.text).not.toContain('filler_01')
@@ -192,7 +234,7 @@ describe('plugin assembly transform', () => {
   it('falls back to a group summary when even names overflow the budget', async () => {
     const { ctx, engine } = await harness(baseConfig({ contextWindow: 2000, thresholdPct: 1, listingMaxTokens: 100 }))
     registerCatalog(ctx, 12)
-    const assembly = await engine.assemble({ sections: [], contexts: [], tools: ctx.tools.schemas(), variables: {} }, undefined)
+    const assembly = await engine.assemble({ sections: [], contexts: [], tools: [...ctx.tools.getAll()], variables: {} }, undefined)
     const manifest = assembly.contexts.find(context => context.name === MANIFEST_CONTEXT)
     expect(manifest?.text).toContain('ungrouped')
   })
@@ -354,6 +396,124 @@ describe('dynamic injection (warm set)', () => {
     const names = (assembly.tools ?? []).map(tool => tool.name)
     expect(names).toContain('filler_02')
     expect(names).not.toContain('filler_01')
+  })
+})
+
+describe('agent-level tool restrictions', () => {
+  it('denies the deferred catalog on the mounted agent scope', async () => {
+    const { ctx, engine } = await harness(baseConfig({ enabled: 'on' }))
+    registerCatalog(ctx)
+    const { agent, log } = mountableAgent()
+    await engine.mountAgent(agent)
+    expect(log.denies).toHaveLength(1)
+    const deny = log.denies[0] ?? []
+    expect(deny).toContain('echo_test')
+    expect(deny).toContain('filler_10')
+    expect(deny).not.toContain('tool_search')
+  })
+
+  it('leaves a small catalog unrestricted under auto', async () => {
+    const { ctx, engine } = await harness(baseConfig({ minCatalogSize: 100 }))
+    registerCatalog(ctx)
+    const { agent, log } = mountableAgent()
+    await engine.mountAgent(agent)
+    expect(log.denies).toHaveLength(0)
+  })
+
+  it('keeps warm tools out of the deny list', async () => {
+    const { ctx, engine } = await harness(baseConfig({ enabled: 'on' }))
+    registerCatalog(ctx)
+    const { agent, log } = mountableAgent()
+    engine.warmTools(agent, ['filler_03'])
+    await engine.mountAgent(agent)
+    const deny = log.denies.at(-1) ?? []
+    expect(deny).not.toContain('filler_03')
+    expect(deny).toContain('filler_04')
+  })
+
+  it('reinstalls the restriction after the warm set changes', async () => {
+    const { ctx, engine } = await harness(baseConfig({ enabled: 'on' }))
+    registerCatalog(ctx)
+    const { agent, log } = mountableAgent()
+    await engine.mountAgent(agent)
+    expect(log.denies[0]).toEqual(expect.arrayContaining(['filler_05']))
+    engine.warmTools(agent, ['filler_05'])
+    await engine.syncWarm(agent)
+    expect(log.denies.at(-1)).not.toContain('filler_05')
+  })
+
+  it('lifts the restriction around a deferred dispatch and restores it', async () => {
+    const { ctx, engine } = await harness(baseConfig({ enabled: 'on' }))
+    registerCatalog(ctx)
+    const { agent, log } = mountableAgent()
+    await engine.mountAgent(agent)
+    const installs = log.denies.length
+    const lifts = log.lifts
+    const value = await engine.withDeferredVisible(agent, async () => 'ran')
+    expect(value).toBe('ran')
+    // The mounted restriction is disposed for the dispatch, then reinstalled.
+    expect(log.denies).toHaveLength(installs + 1)
+    expect(log.lifts).toBe(lifts + 1)
+  })
+
+  it('keeps a denied tool in the catalog for the bridge', async () => {
+    const { ctx, engine } = await harness(baseConfig({ enabled: 'on' }))
+    registerCatalog(ctx)
+    const { agent } = mountableAgent()
+    await engine.mountAgent(agent)
+    expect(engine.knowsTool('filler_01', agent)).toBe(true)
+    expect(engine.knowsTool('no_such_tool', agent)).toBe(false)
+  })
+
+  it('ignores the tools/change its own restriction emits', async () => {
+    const { ctx, engine } = await harness(baseConfig({ enabled: 'on' }))
+    registerCatalog(ctx)
+    // A real registry emits `tools/change` for every scoped restriction change,
+    // including the engine's own, so the fake agent emits it too. The plugin's
+    // own listener is the one under test.
+    const { agent, log } = mountableAgent('cascade-session', () => ctx.emit('tools/change'))
+    await engine.mountAgent(agent)
+    const installs = log.denies.length
+    expect(installs).toBeGreaterThan(0)
+    ctx.emit('tools/change')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    // One external change remounts once; the engine's own restriction must not
+    // re-enter the refresh and cascade.
+    expect(log.denies.length).toBe(installs + 1)
+  })
+
+  it('does not reinstall an unchanged restriction on every assembly', async () => {
+    const { ctx, engine } = await harness(baseConfig({ enabled: 'on' }))
+    registerCatalog(ctx)
+    const { agent, log } = mountableAgent()
+    await engine.mountAgent(agent)
+    const installs = log.denies.length
+    const assembly = { sections: [], contexts: [], tools: [], variables: {} }
+    await engine.assemble(assembly, agent)
+    await engine.assemble(assembly, agent)
+    // Assemblies run every step; an unchanged deny set must leave it alone.
+    expect(log.denies.length).toBe(installs)
+  })
+
+  it('re-reads the catalog when the registry changes', async () => {
+    const { ctx, engine } = await harness(baseConfig({ enabled: 'on' }))
+    registerCatalog(ctx)
+    const { agent, log } = mountableAgent()
+    await engine.mountAgent(agent)
+    ctx.tools.register(filler(20))
+    await engine.refreshAgents()
+    expect(log.denies.at(-1)).toContain('filler_20')
+  })
+
+  it('forgets a disposed agent', async () => {
+    const { ctx, engine } = await harness(baseConfig({ enabled: 'on' }))
+    registerCatalog(ctx)
+    const { agent, log } = mountableAgent()
+    await engine.mountAgent(agent)
+    const installs = log.denies.length
+    engine.unmountAgent(agent)
+    await engine.refreshAgents()
+    expect(log.denies).toHaveLength(installs)
   })
 })
 

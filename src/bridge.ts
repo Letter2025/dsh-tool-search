@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 // dsh-llm 0.1.2 renamed the call-id brand `CallId` -> `ToolCallId`.
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { defineTool, type ToolBatchInput, type ToolBatchResult, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { SearchOutcome } from './types.ts'
 
 /** The three bridge tool names; always eager and never callable through `tool_call`. */
@@ -16,7 +16,12 @@ export interface BridgeDeps {
   /** Whether a name may be executed through the bridge (registered, not a bridge/management tool). */
   canCall(name: string, agent: ToolRunContext['agent']): boolean
   /** Inject tools into the session's visible set for subsequent turns. */
-  warm(names: readonly string[], agent: ToolRunContext['agent']): void
+  warm(names: readonly string[], agent: ToolRunContext['agent']): void | Promise<void>
+  /**
+   * Run a dispatch with the agent's deferred-tool restriction lifted, so a tool
+   * the model can no longer call directly stays reachable through `tool_call`.
+   */
+  expose<T>(agent: ToolRunContext['agent'], run: () => Promise<T>): Promise<T>
 }
 
 function textRender(_args: unknown, value: unknown): { type: 'text'; text: string }[] {
@@ -30,17 +35,14 @@ function errorMessage(error: unknown): string {
 
 type ToolOutcome = { isError?: boolean; error?: unknown; value?: unknown }
 
-/** Normalize the rc.4 single result and alpha2 batch result shapes. */
-function outcomeOf(result: unknown, callId: ReturnType<typeof ToolCallId>): ToolOutcome | undefined {
-  if (typeof result !== 'object' || result === null) return undefined
-  if ('results' in result && Array.isArray(result.results)) {
-    const item = result.results.find(candidate =>
-      typeof candidate === 'object' && candidate !== null && 'callId' in candidate && candidate.callId === callId,
-    )
-    if (typeof item !== 'object' || item === null || !('result' in item)) return undefined
-    return item.result as ToolOutcome
-  }
-  return result as ToolOutcome
+/**
+ * The one model-ordered result this bridge's single-call batch produced.
+ * @param batch - the batch the dispatch returned.
+ * @param callId - the id this bridge assigned to its call.
+ * @returns that call's outcome, or undefined when the batch omitted it.
+ */
+function outcomeOf(batch: ToolBatchResult, callId: ReturnType<typeof ToolCallId>): ToolOutcome | undefined {
+  return batch.results.find(candidate => candidate.callId === callId)?.result as ToolOutcome | undefined
 }
 
 /**
@@ -65,7 +67,7 @@ export function registerBridgeTools(ctx: Context, deps: BridgeDeps): () => void 
         const { query, limit } = args as { query: string; limit?: number }
         try {
           const outcome = await deps.search(query, limit, exec.agent)
-          deps.warm(outcome.matches.map(match => match.name), exec.agent)
+          await deps.warm(outcome.matches.map(match => match.name), exec.agent)
           const payload: Record<string, unknown> = { matches: outcome.matches, mode: outcome.mode }
           if (outcome.hint !== undefined) payload.hint = outcome.hint
           return JSON.stringify(payload)
@@ -85,7 +87,7 @@ export function registerBridgeTools(ctx: Context, deps: BridgeDeps): () => void 
         const { name } = args as { name: string }
         const schema = deps.describe(name, exec.agent)
         if (schema === undefined) return JSON.stringify({ error: `unknown tool "${name}"` })
-        deps.warm([name], exec.agent)
+        await deps.warm([name], exec.agent)
         return JSON.stringify(schema)
       },
     })),
@@ -105,22 +107,18 @@ export function registerBridgeTools(ctx: Context, deps: BridgeDeps): () => void 
         try {
           const callId = ToolCallId(`${String(exec.callId)}:tool:${name}`)
           const toolArguments = toolArgs ?? {}
-          // rc.4 exposes a single-call execute input; alpha2 accepts a batch of
-          // raw model calls. Supplying both shapes lets the public execute
-          // dispatcher consume the one it supports without runtime version
-          // checks or a risky retry after a tool has run.
-          const input = {
-            callId,
-            name,
-            arguments: toolArguments,
-            signal: exec.signal,
-            ...exec.agent !== undefined ? { agent: exec.agent } : {},
+          // `ctx.tools.execute` runs a batch of raw model calls. No `toolStep`
+          // is passed: the dispatched tool is deferred in the model step's
+          // declarations, so naming that step would fail as UNKNOWN_TOOL.
+          const input: ToolBatchInput = {
             calls: [{ type: 'tool-call' as const, id: callId, name, arguments: JSON.stringify(toolArguments) }],
+            signal: exec.signal,
             maxParallelToolCalls: 1,
-          } as unknown as Parameters<typeof ctx.tools.execute>[0]
-          const executed = await ctx.tools.execute(input)
+            ...exec.agent !== undefined ? { agent: exec.agent } : {},
+          }
+          const executed = await deps.expose(exec.agent, () => ctx.tools.execute(input))
           const result = outcomeOf(executed, callId)
-          deps.warm([name], exec.agent)
+          await deps.warm([name], exec.agent)
           if (result === undefined) return JSON.stringify({ ok: false, error: 'tool call returned no result' })
           if (result.isError) {
             const failure = result.error as { message?: unknown } | undefined

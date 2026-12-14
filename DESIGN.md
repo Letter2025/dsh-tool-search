@@ -34,7 +34,7 @@ DSH 是"一切皆插件"，工具数量随 MCP 服务、社区插件增长。所
 | --- | --- | --- |
 | 变换模型可见工具面 | `system-prompt/assemble` 瀑布：`ctx.on('system-prompt/assemble', async (assembly, context, next) => ...)`，可改写 `assembly.tools` 与 `assembly.sections` | `packages/core/system-prompt/src/index.ts:532` |
 | 读取全量目录 | `ctx.tools.schemas(scope?)` → `ToolSchema[]`（name/description/parameters） | `packages/core/tools/src/index.ts:1234` |
-| 重渲染 PTC SDK 声明 | `renderToolsSdk` / `renderToolsSdkPy`（公共导出，按段文本判语言） | `packages/core/tools/src/ts-types.ts:297`、`packages/core/tools/src/py-types.ts:763`；0.2.1-rc.3 起搬到 `packages/core/tool-executor-ptc/src/ts-types.ts:312` / `py-types.ts:762`，由 `@deepseek-ai/dsh-tool-executor-ptc` 根导出（`dsh-tools` 不再导出）→ 只能运行时惰性解析 |
+| 重渲染 PTC SDK 声明 | `renderToolsSdk` / `renderToolsSdkPy`（公共导出，按段文本判语言） | `packages/core/tools/src/ts-types.ts:297`、`packages/core/tools/src/py-types.ts:763`；0.2.1-rc.3 起搬到 `packages/core/tool-executor-ptc/src/ts-types.ts:312` / `py-types.ts:762`，由 `@deepseek-ai/dsh-tool-executor-ptc` 根导出（`dsh-tools` 不再导出）→ 只能运行时惰性解析；0.3.0-rc.1 起该包更名 `@deepseek-ai/dsh-tool-registry-ptc`，插件按新包名优先解析、旧名兜底 |
 | 桥接执行真实工具 | `ctx.tools.execute({ callId, name, arguments, agent, signal })` → 走完整管线（pre-policy → guards → dispatch → post-policy → 通知），事件落库 | `packages/core/tools/src/index.ts:1342` |
 | 注册桥/管理工具 | `ctx.tools.register(definition)`（output.schema/render 必填） | `packages/core/tools/src/index.ts:1037` |
 | 注册技能 | `ctx.skills.register({ name, description, content })` | `packages/skill/skill/src/index.ts:440` |
@@ -173,6 +173,7 @@ preload 开启 → 记警告并保持不激活（不 fail-loud，因配置可由
 | 配置改了不生效 | mtime 热重载 + 写入时主动失效 |
 | dsh 0.2.1-rc.3 上插件整体不加载 / 表改写失效 | 渲染器惰性解析（`dsh-tool-executor-ptc` → `dsh-tools` → `{}`）；`assembly.tools` 不存在时只改 `tools:sdk` 与 contexts，绝不读/写表 |
 | dsh 0.2.2-alpha.2 / 0.2.2-rc.1 / 0.2.2-rc.3 / 0.2.2-rc.5 上原生工具声明不再经过本插件 | 原生 schema 由宿主的 `ToolExecutor.describe()` 产出，瀑布只交出 `sections`/`contexts`/`variables`；插件把 `context.toolSet` 传进 `schemas()`/`get()` 保证不披露未准入工具，并只重写 `tools:sdk` 与目录 |
+| dsh 0.3.0-rc.1 上「按步骤定工具」被删 | 工具由 provider 按 Agent 添加、`ctx.tools` 只路由，瀑布无工具表。插件改用 `agent.ctx.tools.restrict()` 把目录里的工具从该 Agent 的继承集里排除（只 deny 全局注册表里也有的名字，误伤不到别人加在该 scope 的工具），`tool_call` 期间解除限制再 execute，并忽略由自身限制引发的 `tools/change`；工具表瘦身只对仍自带表的宿主生效 |
 | PTC 作用域被当成 native 改写（顶掉 run_code） | 保留折叠后的工具表，改渲染 `tools:sdk`：只声明 eager+桥，语言由段文本判定（`interface ToolArgsMap`/`TypedDict`），认不出就不动；目录随 `run_code` 版表头注入 contexts；`both` 把 run_code 并入 eager，桥拒调 |
 
 ## 6. 里程碑
@@ -182,4 +183,5 @@ preload 开启 → 记警告并保持不激活（不 fail-loud，因配置可由
 - v0.1.10：适配 dsh 0.2.2-rc.1（清单升级：`@deepseek-ai/dsh-*` 0.2.2-rc.1、cordis ~4.1.0、schemastery ~3.19.0；rc.1 相对 0.2.2-alpha.2 未改动本插件依赖的任何接缝，无代码变更）
 - v0.1.11：适配 dsh 0.2.2-rc.3（清单升级：`@deepseek-ai/dsh-*` 0.2.2-rc.3；rc.3 的 tools 改动均为新增契约——审批/守卫/后置拦截可携带结构化 `info`、`ToolContextUnavailableError`、只读工具并发安全声明——本插件只读 `error.message`，不受影响。锁文件需重建：rc.1 树里精确 peer 的传递依赖（如 `dsh-sandbox-policy@0.2.2-rc.1`）会与 rc.3 冲突，删 `package-lock.json` + `node_modules` 后 `npm install` 即可，不要用 `--legacy-peer-deps`）
 - v0.1.12：适配 dsh 0.2.2-rc.5（清单升级：`@deepseek-ai/dsh-*` 0.2.2-rc.5；rc.3 → rc.5 仅 13 个 commit，与本插件接缝相关的唯一源码改动是 `packages/llm/llm/src/error.ts` 新增 `CONTENT_REFUSED` 失败码，而本插件不消费 LLM 失败码；tools / session / system-prompt / PTC 源码零改动。同样需删锁文件与 `node_modules` 后重装）
+- v0.1.13：适配 dsh 0.3.0-rc.1（清单：`@deepseek-ai/dsh-*` 0.3.0-rc.1、cordis ~4.2.0、schemastery ~3.20.0，peer 保留旧范围并追加 `^0.3.0-rc.1`/`~4.2.0`/`~3.20.0`。代码：工具挂载从「步骤工具条件」改为 `agent.ctx.tools.restrict()` 的 Agent 级限制（`tool-registry-roots`），`tool_call` 期间解除限制再 `ctx.tools.execute`（`tool-call-parent` 的 parent 只对 pipeline 有意义，batch 入口不受影响）；`ctx.tools.execute` 只剩批量形态，删掉双重断言；`ToolCallParent` 字段是 `host` 而非 `environment`；`knowledgeTool` 改读挂载快照（限制会收窄 scoped 读）；PTC 渲染器包名改 `@deepseek-ai/dsh-tool-registry-ptc`。测试宿主改用真实 `NativeToolRegistry`/`ToolRuntime`/`SystemPrompt` + `PersistedSessionDataService`/`SessionProjectionRegistry`，并给插件函数补 `inject`，否则 cordis 4.2 下 `ctx.tools` 为 undefined）
 - v0.2.0：`tools/change` 目录缓存、更多 rerank 端点兼容、web UI 状态显示

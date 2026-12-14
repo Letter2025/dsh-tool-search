@@ -2,8 +2,14 @@ import { describe, expect, it } from 'vitest'
 import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
 import { applySdkSection, PTC_MANIFEST_HEADER, SDK_SECTION, sdkSchemas, type SdkSchema } from '../src/sdk.ts'
 
-function assembly(sections: PromptAssembly['sections']): PromptAssembly {
-  return { sections, contexts: [], tools: [], variables: {} }
+function assembly(sections: ReadonlyArray<Pick<PromptAssembly['sections'][number], 'name' | 'text'>>): PromptAssembly {
+  return {
+    sections: sections.map(({ name, text }, index) => ({ name, text, order: index })),
+    contexts: [],
+    tools: [],
+    variables: {},
+    systemUpdates: () => [],
+  }
 }
 
 const TS_TEXT = [

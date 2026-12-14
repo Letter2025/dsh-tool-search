@@ -86,7 +86,7 @@ describe('computeDisclosure', () => {
 })
 
 describe('applyDisclosure', () => {
-  const assembly = { sections: [], contexts: [], tools: [], variables: {} }
+  const assembly = { sections: [], contexts: [], tools: [], variables: {}, systemUpdates: () => [] }
 
   it('leaves the assembly untouched at tier 0', () => {
     expect(applyDisclosure(assembly, { tier: 0, tools: [], manifest: '' })).toBe(assembly)
