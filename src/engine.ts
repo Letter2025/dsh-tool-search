@@ -516,6 +516,19 @@ export class ToolSearchEngine {
     this.restoreRestriction(agent, deny)
   }
 
+  /**
+   * Lift every restriction this engine installed and forget its state. A
+   * restriction lives on the Agent's own scope, so an unloaded plugin that
+   * leaked one would keep the Agent narrowed for the life of the process (and
+   * the next plugin load would read an already-slimmed catalog).
+   */
+  dispose(): void {
+    for (const agent of [...this.mounts.keys()]) this.clearRestriction(agent)
+    this.mountedRows.clear()
+    this.ptcAgents.clear()
+    this.warm.clear()
+    this.preloadedSessions.clear()
+  }
   /** Whether this agent's catalog is served from a strict `ptc` SDK section. */
   isPtcAgent(agent: Agent | undefined): boolean {
     return agent !== undefined && this.ptcAgents.has(agent)

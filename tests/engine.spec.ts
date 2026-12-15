@@ -294,6 +294,24 @@ describe('plugin assembly transform', () => {
     expect(log.denies.length).toBe(1)
   })
 
+  it('lifts every mounted restriction when the engine is disposed', async () => {
+    const { engine } = await harness(baseConfig({ enabled: 'on' }))
+    const { agent, log } = mountableAgent()
+    await engine.mountAgent(agent)
+    const declared = ['tool_search', 'tool_describe', 'tool_call', 'echo_test']
+    await engine.assemble({
+      sections: [
+        { name: 'tools:ptc-only', text: 'run_code is the only tool you can call directly' },
+        { name: 'tools:sdk', text: ptcSdkText(declared) },
+      ],
+      contexts: [],
+      variables: {},
+    } as unknown as Parameters<typeof engine.assemble>[0], agent)
+    expect(log.denies.length).toBe(1)
+    engine.dispose()
+    expect(log.lifts).toBe(1)
+    expect(engine.isPtcAgent(agent)).toBe(false)
+  })
   it('defers a binding that appears after the first assembly without changing the section', async () => {
     const { engine } = await harness(baseConfig({ enabled: 'on' }))
     const { agent, log } = mountableAgent()
