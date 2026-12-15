@@ -67,6 +67,9 @@ export function apply(ctx: Context, config: ToolSearchConfig): ToolSearchEngine 
     return undefined
   }, { global: true })
   ctx.on('agent/disposed', ({ agent }) => { engine.unmountAgent(agent) }, { global: true })
+  // A restriction lives on the Agent's scope, not on this plugin's: yield the
+  // engine's cleanup so an unload cannot leave every Agent narrowed.
+  ctx.effect(() => () => { engine.dispose() })
   ctx.on('tools/change', () => {
     void engine.refreshAgents().catch(() => undefined)
   })
