@@ -21,8 +21,10 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noEmit": true,
-    "types": ["node"],
-    "typeRoots": ["../../node_modules/@types"]
+   "types": ["node"],
+    // The published tree installs its own devDependencies; a monorepo checkout
+    // may also carry @types one level above the package.
+    "typeRoots": ["./node_modules/@types", "../../node_modules/@types"]
   },
   "include": ["src", "tests"]
 }

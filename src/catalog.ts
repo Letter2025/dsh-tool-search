@@ -43,7 +43,12 @@ export function snapshotCatalog(schemas: readonly ToolSchema[], groups: readonly
 export function describeTool(entries: readonly CatalogEntry[], name: string): { name: string; description: string; parameters: ToolSchema['parameters'] } | undefined {
   const entry = entries.find(candidate => candidate.name === name)
   if (entry === undefined) return undefined
-  return { name: entry.name, description: entry.description, parameters: entry.parameters }
+  return {
+    name: entry.name,
+    description: entry.description,
+    parameters: entry.parameters,
+    ...entry.declaration === undefined ? {} : { declaration: entry.declaration },
+  }
 }
 
 /**

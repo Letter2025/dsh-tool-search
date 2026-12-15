@@ -4,13 +4,13 @@ import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { PromptAssembly, PromptPresentation } from '@deepseek-ai/dsh-system-prompt'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { snapshotCatalog, describeTool, buildCatalogView } from './catalog.ts'
-import { FORCED_EAGER } from './groups.ts'
+import { FORCED_EAGER, groupFor } from './groups.ts'
 import { BRIDGE_NAMES } from './bridge.ts'
 import { keywordSearch, searchCatalog } from './matcher.ts'
 import { RuntimeConfigStore } from './config.ts'
 import { applyDisclosure, budgetFor, computeDisclosure, computeTier, withManifest, type DisclosureResult } from './disclosure.ts'
 import { isPtcOnlyAssembly, transportNamesIn } from './ptc.ts'
-import { applySdkSection, PTC_MANIFEST_HEADER, sdkSchemas } from './sdk.ts'
+import { applySdkSection, filterSdkDeclarations, parseSdkDeclarations, PTC_MANIFEST_HEADER, SDK_SECTION, sdkSchemas } from './sdk.ts'
 import { estimateTokens } from './catalog.ts'
 import { buildGroupedManifest } from './groups.ts'
 import type {
@@ -116,6 +116,12 @@ export class ToolSearchEngine {
    */
   private readonly mountedRows = new Map<Agent, CatalogEntry[]>()
   /**
+   * Mounted agents whose catalog lives in the generated `tools:sdk` section.
+   * A strict `ptc` root exposes only the `run_code` entry through `ctx.tools`,
+   * so such an agent's `mountedRows` comes from its own SDK declarations.
+   */
+  private readonly ptcAgents = new Set<Agent>()
+  /**
    * Nesting depth of the engine's own `restrict()` and disposer calls. The
    * registry emits `tools/change` for a scoped restriction change, so a refresh
    * started from that event must not re-enter while the engine is the producer.
@@ -145,6 +151,7 @@ export class ToolSearchEngine {
   unmountAgent(agent: Agent): void {
     this.clearRestriction(agent)
     this.mountedRows.delete(agent)
+    this.ptcAgents.delete(agent)
   }
 
   /** Re-read every mounted agent's catalog and reinstall its restriction. */
@@ -177,13 +184,18 @@ export class ToolSearchEngine {
     // prompt. Restricting the agent's scope is the path that does.
     const ownsTable = Array.isArray(assembly.tools)
     const agent = agentOf(scope)
+    // A strict `ptc` scope carries its catalog in the SDK section: its root
+    // answers `ctx.tools` with the transport alone, so the section is the only
+    // place the declared program bindings can be read.
+    const ptcScope = ptc && agent !== undefined
     // A scope the plugin did not mount keeps the surface the host built for it:
     // no restriction is installed there, so a manifest would list tools the
     // model can already call directly.
-    const mounted = agent !== undefined && this.mounts.has(agent)
-    if (!ownsTable && !mounted) return assembly
+    const mounted = agent !== undefined && (this.mounts.has(agent) || this.mountedRows.has(agent))
+    if (!ownsTable && !mounted && !ptcScope) return assembly
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
     const groups = runtime.config.groups ?? []
+    if (ptcScope) this.capturePtcCatalog(agent, assembly, groups)
     const entries = this.catalogFor(agent, groups)
     const transport = transportNamesIn(assembly)
     const decision = await this.decide(agent, entries, runtime.config, transport, ptc ? PTC_MANIFEST_HEADER : undefined)
@@ -191,9 +203,14 @@ export class ToolSearchEngine {
       this.clearRestriction(agent)
       return assembly
     }
-    this.installRestriction(agent, entries, decision.allowed)
+    this.installRestriction(agent, entries, decision.allowed, ptcScope)
+    if (ptc) {
+      // The declarations are the host's own text: dropping the deferred member
+      // blocks keeps every eager declaration byte-identical, which a re-render
+      // from catalog rows cannot (a PTC scope exposes no parameter schemas).
+      return withManifest(this.withDeclarations(assembly, decision.allowed), decision.disclosure.manifest)
+    }
     const declared = sdkSchemas(decision.disclosure.tools, name => this.ctx.tools.get(name, agent)?.output.schema)
-    if (ptc) return withManifest(await applySdkSection(assembly, declared), decision.disclosure.manifest)
     if (!ownsTable) return withManifest(assembly, decision.disclosure.manifest)
     return await applySdkSection(applyDisclosure(assembly as PromptAssembly, decision.disclosure), declared)
   }
@@ -247,7 +264,7 @@ export class ToolSearchEngine {
    * @param scope - the calling agent.
    * @returns the model-facing schema fields, or `undefined` when unknown.
    */
-  describe(name: string, scope: object | undefined): { name: string; description: string; parameters: ToolSchema['parameters'] } | undefined {
+  describe(name: string, scope: object | undefined): { name: string; description: string; parameters: ToolSchema['parameters']; declaration?: string } | undefined {
     const agent = agentOf(scope)
     const entries = this.catalogFor(agent, [])
     const schema = describeTool(entries, name)
@@ -311,7 +328,7 @@ export class ToolSearchEngine {
       this.clearRestriction(agent)
       return
     }
-    this.installRestriction(agent, rows, decision.allowed)
+    this.installRestriction(agent, rows, decision.allowed, this.ptcAgents.has(agent))
   }
 
   /**
@@ -419,11 +436,15 @@ export class ToolSearchEngine {
   private async remount(agent: Agent): Promise<void> {
     this.clearRestriction(agent)
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
-    const rows = snapshotCatalog(this.ctx.tools.getAll(agent), runtime.config.groups ?? [])
-    this.mountedRows.set(agent, rows)
+    const groups = runtime.config.groups ?? []
+    // A strict `ptc` agent keeps the catalog captured from its SDK section: the
+    // root never reports the bindings, so re-reading would erase the catalog and
+    // drop the restriction with it.
+    if (!this.ptcAgents.has(agent)) this.mountedRows.set(agent, snapshotCatalog(this.ctx.tools.getAll(agent), groups))
+    const rows = this.mountedRows.get(agent) ?? []
     const decision = await this.decide(agent, rows, runtime.config)
     if (decision === undefined) return
-    this.installRestriction(agent, rows, decision.allowed)
+    this.installRestriction(agent, rows, decision.allowed, this.ptcAgents.has(agent))
   }
 
   /**
@@ -473,17 +494,75 @@ export class ToolSearchEngine {
    * @param agent - the agent whose declarations narrow.
    * @param rows - the agent's full catalog rows.
    * @param allowed - the names the decision keeps callable.
+   * @param ptc - whether the catalog came from a strict `ptc` scope's SDK
+   *   section, whose bindings the unscoped `ctx.tools` listing never carries.
    */
-  private installRestriction(agent: Agent | undefined, rows: readonly CatalogEntry[], allowed: ReadonlySet<string>): void {
+  private installRestriction(
+    agent: Agent | undefined,
+    rows: readonly CatalogEntry[],
+    allowed: ReadonlySet<string>,
+    ptc = false,
+  ): void {
     if (agent === undefined || !this.mountedRows.has(agent)) return
     const global = new Set(this.ctx.tools.getAll().map(tool => tool.name))
-    const deny = rows.filter(entry => !allowed.has(entry.name) && global.has(entry.name)).map(entry => entry.name)
+    // A strict `ptc` root reports only the transport, so its bindings never
+    // reach the global listing; every name in that catalog is a registration.
+    const deny = rows.filter(entry => !allowed.has(entry.name) && (ptc || global.has(entry.name))).map(entry => entry.name)
     // An assembly runs every step; an unchanged deny set must not churn the
     // registry (each change emits `tools/change` to every listener).
     if (sameNames(this.mounts.get(agent)?.deny, deny)) return
     this.clearRestriction(agent)
     if (deny.length === 0) return
     this.restoreRestriction(agent, deny)
+  }
+
+  /** Whether this agent's catalog is served from a strict `ptc` SDK section. */
+  isPtcAgent(agent: Agent | undefined): boolean {
+    return agent !== undefined && this.ptcAgents.has(agent)
+  }
+
+  /**
+   * Capture a strict `ptc` agent's catalog from its own generated SDK section.
+   * The scope's root answers `ctx.tools.getAll(agent)` with the `run_code`
+   * transport alone, so this section is the only surface that lists the declared
+   * program bindings. Only the first capture is kept: once the restriction lands
+   * the host omits the deferred declarations again.
+   * @param agent - the agent whose SDK section carries the catalog.
+   * @param assembly - the settled assembly for that agent.
+   * @param groups - configured groups used to annotate each row.
+   */
+  private capturePtcCatalog(agent: Agent, assembly: AssemblySurface, groups: readonly ToolGroupSpec[]): void {
+    if (this.ptcAgents.has(agent)) return
+    const section = assembly.sections.find(entry => entry.name === SDK_SECTION)
+    if (section === undefined) return
+    const declarations = parseSdkDeclarations(section.text)
+    if (declarations.length === 0) return
+    this.ptcAgents.add(agent)
+    this.mountedRows.set(agent, declarations.map(declaration => ({
+      name: declaration.name,
+      description: declaration.description,
+      parameters: { type: 'object', properties: {} },
+      group: groupFor(declaration.name, groups),
+      declaration: declaration.declaration,
+    })))
+  }
+
+  /**
+   * Drop the declarations of deferred tools from a strict `ptc` SDK section.
+   * Every kept member block stays byte-identical to the host's own rendering.
+   * @param assembly - the settled assembly.
+   * @param keep - tool names that stay declared.
+   * @returns the assembly with the filtered section, or the same assembly.
+   */
+  private withDeclarations(assembly: AssemblySurface, keep: ReadonlySet<string>): AssemblySurface {
+    const section = assembly.sections.find(entry => entry.name === SDK_SECTION)
+    if (section === undefined) return assembly
+    const text = filterSdkDeclarations(section.text, keep)
+    if (text === section.text) return assembly
+    return {
+      ...assembly,
+      sections: assembly.sections.map(entry => entry.name === SDK_SECTION ? { ...entry, text } : entry),
+    }
   }
 
   /** Install one deny restriction for an agent, replacing any prior one. */

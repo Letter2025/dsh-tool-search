@@ -12,9 +12,15 @@ export interface BridgeDeps {
   /** Search over the deferred catalog (rerank with keyword fallback). */
   search(query: string, limit: number | undefined, agent: ToolRunContext['agent']): Promise<SearchOutcome>
   /** Full schema of one catalog tool, or undefined when unknown. */
-  describe(name: string, agent: ToolRunContext['agent']): { name: string; description: string } | undefined
+  describe(name: string, agent: ToolRunContext['agent']): { name: string; description: string; parameters?: unknown; declaration?: string } | undefined
   /** Whether a name may be executed through the bridge (registered, not a bridge/management tool). */
   canCall(name: string, agent: ToolRunContext['agent']): boolean
+  /**
+   * Whether this agent's scope is strict `ptc`, where tools are program
+   * bindings: `ctx.tools.execute` cannot dispatch them by name, so the bridge
+   * hands the declaration back instead.
+   */
+  ptc(agent: ToolRunContext['agent']): boolean
   /** Inject tools into the session's visible set for subsequent turns. */
   warm(names: readonly string[], agent: ToolRunContext['agent']): void | Promise<void>
   /**
@@ -101,6 +107,14 @@ export function registerBridgeTools(ctx: Context, deps: BridgeDeps): () => void 
       output: { schema: { type: 'string' }, render: textRender },
       async execute(args: unknown, exec: ToolRunContext): Promise<string> {
         const { name, arguments: toolArgs } = args as { name: string; arguments?: Record<string, unknown> }
+        if (deps.ptc(exec.agent)) {
+          // A PTC root exposes only its `run_code` entry; program bindings are
+          // not entries, so a raw batch call for one fails as UNKNOWN_TOOL.
+          return JSON.stringify({
+            ok: false,
+            error: 'tool_call is not available in PTC mode: call tool_describe("' + name + '") and then invoke await tools.' + name + '({ ... }) from a later program turn',
+          })
+        }
         if (!deps.canCall(name, exec.agent)) {
           return JSON.stringify({ ok: false, error: `tool "${name}" is not callable through tool_call` })
         }

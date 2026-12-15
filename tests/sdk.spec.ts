@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
-import { applySdkSection, PTC_MANIFEST_HEADER, SDK_SECTION, sdkSchemas, type SdkSchema } from '../src/sdk.ts'
+import { applySdkSection, filterSdkDeclarations, parseSdkDeclarations, PTC_MANIFEST_HEADER, SDK_SECTION, sdkSchemas, type SdkSchema } from '../src/sdk.ts'
 
 function assembly(sections: ReadonlyArray<Pick<PromptAssembly['sections'][number], 'name' | 'text'>>): PromptAssembly {
   return {
@@ -94,5 +94,87 @@ describe('PTC_MANIFEST_HEADER', () => {
     expect(PTC_MANIFEST_HEADER).toContain('run_code')
     expect(PTC_MANIFEST_HEADER).toContain('tools.tool_search')
     expect(PTC_MANIFEST_HEADER).toContain('tools.tool_describe')
+  })
+})
+
+/** A generated PTC section: two bindings in both maps, plus fixed preambles. */
+const PTC_TEXT = [
+  'Program-only SDK bindings:',
+  '',
+  'type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }',
+  '',
+  'interface ToolArgsMap {',
+  '  /** Search the deferred catalog. */',
+  '  tool_search: {',
+  '    /** The query text. */',
+  '    query: string;',
+  '  } & Record<string, JsonValue>;',
+  '  /** Read an MCP resource. */',
+  '  read_mcp_resource: {',
+  '    server: string;',
+  '  };',
+  '}',
+  '',
+  'interface ToolOutputMap {',
+  '  /** Search the deferred catalog. */',
+  '  tool_search: {',
+  '    matches: string[];',
+  '  };',
+  '  /** Read an MCP resource. */',
+  '  read_mcp_resource: {',
+  '    text: string;',
+  '  };',
+  '}',
+  '',
+  'type ToolName = keyof ToolOutputMap',
+].join('\n')
+
+describe('parseSdkDeclarations', () => {
+  const declarations = parseSdkDeclarations(PTC_TEXT)
+
+  it('reads every binding the generated ToolArgsMap declares', () => {
+    expect(declarations.map(declaration => declaration.name)).toEqual(['tool_search', 'read_mcp_resource'])
+  })
+
+  it('attaches the member JSDoc as the description', () => {
+    expect(declarations[0]?.description).toBe('Search the deferred catalog.')
+    expect(declarations[1]?.description).toBe('Read an MCP resource.')
+  })
+
+  it('keeps each member block byte-identical to the section', () => {
+    expect(declarations[1]?.declaration).toBe(['  /** Read an MCP resource. */', '  read_mcp_resource: {', '    server: string;', '  };'].join('\n'))
+  })
+
+  it('ignores a section with no generated interface', () => {
+    expect(parseSdkDeclarations('## Generated declarations')).toEqual([])
+  })
+})
+
+describe('filterSdkDeclarations', () => {
+  it('drops a deferred member from both generated maps', () => {
+    const filtered = filterSdkDeclarations(PTC_TEXT, new Set(['tool_search']))
+    expect(filtered).not.toContain('read_mcp_resource')
+    expect(filtered).toContain('tool_search')
+    expect(filtered).toContain('type ToolName = keyof ToolOutputMap')
+    expect(parseSdkDeclarations(filtered).map(declaration => declaration.name)).toEqual(['tool_search'])
+  })
+
+  it('keeps the preamble and trailer untouched around a filtered interface', () => {
+    const filtered = filterSdkDeclarations(PTC_TEXT, new Set(['tool_search']))
+    expect(filtered.startsWith('Program-only SDK bindings:')).toBe(true)
+    expect(filtered.endsWith('type ToolName = keyof ToolOutputMap')).toBe(true)
+  })
+
+  it('is idempotent', () => {
+    const once = filterSdkDeclarations(PTC_TEXT, new Set(['tool_search']))
+    expect(filterSdkDeclarations(once, new Set(['tool_search']))).toBe(once)
+  })
+
+  it('returns the section unchanged when every declaration is kept', () => {
+    expect(filterSdkDeclarations(PTC_TEXT, new Set(['tool_search', 'read_mcp_resource']))).toBe(PTC_TEXT)
+  })
+
+  it('returns a section without a generated interface unchanged', () => {
+    expect(filterSdkDeclarations('## Generated declarations', new Set())).toBe('## Generated declarations')
   })
 })
