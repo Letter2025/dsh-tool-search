@@ -195,7 +195,7 @@ export class ToolSearchEngine {
     if (!ownsTable && !mounted && !ptcScope) return assembly
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
     const groups = runtime.config.groups ?? []
-    if (ptcScope) this.capturePtcCatalog(agent, assembly, groups)
+    if (ptcScope) this.syncPtcCatalog(agent, assembly, groups)
     const entries = this.catalogFor(agent, groups)
     const transport = transportNamesIn(assembly)
     const decision = await this.decide(agent, entries, runtime.config, transport, ptc ? PTC_MANIFEST_HEADER : undefined)
@@ -522,29 +522,38 @@ export class ToolSearchEngine {
   }
 
   /**
-   * Capture a strict `ptc` agent's catalog from its own generated SDK section.
-   * The scope's root answers `ctx.tools.getAll(agent)` with the `run_code`
-   * transport alone, so this section is the only surface that lists the declared
-   * program bindings. Only the first capture is kept: once the restriction lands
-   * the host omits the deferred declarations again.
+   * Merge a strict `ptc` agent's catalog with the declarations its generated SDK
+   * section currently carries. The scope's root answers `ctx.tools.getAll(agent)`
+   * with the `run_code` transport alone, so this section is the only surface that
+   * lists the declared program bindings. Rows are merged, never replaced: a tool
+   * registered after the first assembly (an MCP server that connects mid-session)
+   * appears here before any restriction covers it, and the restriction installed
+   * from the merged catalog then hides it from later steps.
    * @param agent - the agent whose SDK section carries the catalog.
    * @param assembly - the settled assembly for that agent.
    * @param groups - configured groups used to annotate each row.
    */
-  private capturePtcCatalog(agent: Agent, assembly: AssemblySurface, groups: readonly ToolGroupSpec[]): void {
-    if (this.ptcAgents.has(agent)) return
+  private syncPtcCatalog(agent: Agent, assembly: AssemblySurface, groups: readonly ToolGroupSpec[]): void {
     const section = assembly.sections.find(entry => entry.name === SDK_SECTION)
     if (section === undefined) return
     const declarations = parseSdkDeclarations(section.text)
     if (declarations.length === 0) return
+    const rows = this.mountedRows.get(agent) ?? []
+    const known = new Set(rows.map(row => row.name))
+    const merged = [...rows]
+    for (const declaration of declarations) {
+      if (known.has(declaration.name)) continue
+      known.add(declaration.name)
+      merged.push({
+        name: declaration.name,
+        description: declaration.description,
+        parameters: { type: 'object', properties: {} },
+        group: groupFor(declaration.name, groups),
+        declaration: declaration.declaration,
+      })
+    }
     this.ptcAgents.add(agent)
-    this.mountedRows.set(agent, declarations.map(declaration => ({
-      name: declaration.name,
-      description: declaration.description,
-      parameters: { type: 'object', properties: {} },
-      group: groupFor(declaration.name, groups),
-      declaration: declaration.declaration,
-    })))
+    this.mountedRows.set(agent, merged)
   }
 
   /**

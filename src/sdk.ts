@@ -144,8 +144,12 @@ export interface SdkDeclaration {
   readonly declaration: string
 }
 
-/** A member line of a generated interface: two-space indent, `name:` or `name?:`. */
-const MEMBER_START = /^ {2}([A-Za-z_][A-Za-z0-9_]*)\??: /
+/**
+ * A member line of a generated interface: two-space indent, `name:` or
+ * `name?:`. Names that are not TypeScript identifiers (an MCP tool such as
+ * `mcp__chrome-devtools__click` contains a hyphen) are rendered quoted.
+ */
+const MEMBER_START = /^ {2}(?:"([^"]+)"|'([^']+)'|([A-Za-z_][A-Za-z0-9_]*))\??: /
 /** The opening line of a JSDoc block on a generated member (member level). */
 const DOC_OPEN = /^ {2}\/\*\*/
 /** The closing line of a JSDoc block. */
@@ -199,7 +203,7 @@ function sdkMembers(body: readonly string[]): SdkMember[] {
     const match = MEMBER_START.exec(line)
     if (match !== null) {
       if (current !== undefined) members.push(current)
-      current = { name: match[1] ?? '', lines: [...doc, line], doc }
+      current = { name: match[1] ?? match[2] ?? match[3] ?? '', lines: [...doc, line], doc }
       doc = []
       continue
     }

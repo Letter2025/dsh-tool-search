@@ -96,6 +96,45 @@ describe('PTC_MANIFEST_HEADER', () => {
     expect(PTC_MANIFEST_HEADER).toContain('tools.tool_describe')
   })
 })
+/** The character the generator wraps around a member name that is not a TS identifier. */
+const DQUOTE = String.fromCharCode(34)
+
+/** A generated section whose MCP tool names must be rendered quoted. */
+const QUOTED_TEXT = [
+  'interface ToolArgsMap {',
+  '  read: {',
+  '    path: string;',
+  '  };',
+  '  ' + DQUOTE + 'mcp__demo__click' + DQUOTE + ': {',
+  '    uid: string;',
+  '  };',
+  '  ' + DQUOTE + 'mcp__demo__close' + DQUOTE + ': {',
+  '    pageId: number;',
+  '  };',
+  '}',
+  '',
+  'interface ToolOutputMap {',
+  '  read: {',
+  '    text: string;',
+  '  };',
+  '  ' + DQUOTE + 'mcp__demo__click' + DQUOTE + ': {',
+  '    ok: boolean;',
+  '  };',
+  '}',
+].join('\n')
+
+describe('quoted member names', () => {
+  it('parses an MCP tool name the generator rendered quoted', () => {
+    expect(parseSdkDeclarations(QUOTED_TEXT).map(declaration => declaration.name)).toEqual(['read', 'mcp__demo__click', 'mcp__demo__close'])
+  })
+
+  it('drops a quoted deferred member from both maps', () => {
+    const filtered = filterSdkDeclarations(QUOTED_TEXT, new Set(['read']))
+    expect(filtered).not.toContain('mcp__demo__click')
+    expect(filtered).not.toContain('mcp__demo__close')
+    expect(parseSdkDeclarations(filtered).map(declaration => declaration.name)).toEqual(['read'])
+  })
+})
 
 /** A generated PTC section: two bindings in both maps, plus fixed preambles. */
 const PTC_TEXT = [

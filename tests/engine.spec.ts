@@ -82,10 +82,16 @@ function filler(index: number) {
   })
 }
 
+/** The generator quotes a member name that is not a TypeScript identifier. */
+function memberKey(name: string): string {
+  const quote = String.fromCharCode(34)
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : quote + name + quote
+}
+
 /** A generated PTC section declaring `names` in both interface maps. */
 function ptcSdkText(names: readonly string[]): string {
-  const args = names.flatMap(name => ['  /** ' + name + ' tool. */', '  ' + name + ': {', '    input?: string;', '  } & Record<string, JsonValue>;'])
-  const output = names.flatMap(name => ['  /** ' + name + ' tool. */', '  ' + name + ': {', '    value?: string;', '  } & Record<string, JsonValue>;'])
+  const args = names.flatMap(name => ['  /** ' + name + ' tool. */', '  ' + memberKey(name) + ': {', '    input?: string;', '  } & Record<string, JsonValue>;'])
+  const output = names.flatMap(name => ['  /** ' + name + ' tool. */', '  ' + memberKey(name) + ': {', '    value?: string;', '  } & Record<string, JsonValue>;'])
   return [
     'Program-only SDK bindings:',
     '',
@@ -288,6 +294,35 @@ describe('plugin assembly transform', () => {
     expect(log.denies.length).toBe(1)
   })
 
+  it('defers a binding that appears after the first assembly without changing the section', async () => {
+    const { engine } = await harness(baseConfig({ enabled: 'on' }))
+    const { agent, log } = mountableAgent()
+    await engine.mountAgent(agent)
+    const first = ['tool_search', 'tool_describe', 'tool_call', 'echo_test']
+    const presentation = (names: readonly string[]) => ({
+      sections: [
+        { name: 'tools:ptc-only', text: 'run_code is the only tool you can call directly' },
+        { name: 'tools:sdk', text: ptcSdkText(names) },
+      ],
+      contexts: [],
+      variables: {},
+    })
+    const settled = await engine.assemble(presentation(first) as unknown as Parameters<typeof engine.assemble>[0], agent)
+    const settledSdk = settled.sections.find(section => section.name === 'tools:sdk')?.text ?? ''
+    // The MCP server connects mid-session: the registry renders one more
+    // binding, which the section parser must see even though its key is quoted.
+    // The hyphen makes the generator render this member name quoted.
+    const late = 'mcp__chrome-devtools__click'
+    const result = await engine.assemble(presentation([...first, late]) as unknown as Parameters<typeof engine.assemble>[0], agent)
+    const sdk = result.sections.find(section => section.name === 'tools:sdk')?.text ?? ''
+    // Dropping the late member leaves the host's own text byte-identical, so the
+    // harness has no changed section to re-send.
+    expect(sdk).toBe(settledSdk)
+    const manifest = result.contexts.find(context => context.name === MANIFEST_CONTEXT)
+    expect(manifest?.text).toContain(late)
+    expect(log.denies.at(-1)).toContain(late)
+    expect(engine.describe(late, agent)?.declaration).toContain(late)
+  })
   it('hands the declaration back from tool_describe on a PTC scope', async () => {
     const { engine } = await harness(baseConfig({ enabled: 'on' }))
     const { agent } = mountableAgent()
