@@ -82,6 +82,7 @@ export function apply(ctx: Context, config: ToolSearchConfig): ToolSearchEngine 
       if (BLOCKED_FROM_BRIDGE.has(name)) return false
       return engine.knowsTool(name, agent)
     },
+    ptc: agent => engine.isPtcAgent(agent),
     expose: (agent, run) => engine.withDeferredVisible(agent, run),
   }
   registerBridgeTools(ctx, deps)

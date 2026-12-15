@@ -82,6 +82,27 @@ function filler(index: number) {
   })
 }
 
+/** A generated PTC section declaring `names` in both interface maps. */
+function ptcSdkText(names: readonly string[]): string {
+  const args = names.flatMap(name => ['  /** ' + name + ' tool. */', '  ' + name + ': {', '    input?: string;', '  } & Record<string, JsonValue>;'])
+  const output = names.flatMap(name => ['  /** ' + name + ' tool. */', '  ' + name + ': {', '    value?: string;', '  } & Record<string, JsonValue>;'])
+  return [
+    'Program-only SDK bindings:',
+    '',
+    'type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }',
+    '',
+    'interface ToolArgsMap {',
+    ...args,
+    '}',
+    '',
+    'interface ToolOutputMap {',
+    ...output,
+    '}',
+    '',
+    'type ToolName = keyof ToolOutputMap',
+  ].join('\n')
+}
+
 function registerCatalog(ctx: Context, count = 10) {
   ctx.tools.register(echoTool)
   for (let i = 1; i <= count; i += 1) ctx.tools.register(filler(i))
@@ -171,11 +192,11 @@ describe('plugin assembly transform', () => {
   it('keeps the strict PTC tool table but slims its SDK declarations', async () => {
     const { ctx, engine } = await harness(baseConfig({ enabled: 'on' }))
     registerCatalog(ctx)
-    const sdkText = ['## Writing code for run_code', '```ts', 'interface ToolArgsMap {', '  echo_test: { text: string };', '  filler_01: {  };', '}', '```'].join('\n')
+    const declared = ['tool_search', 'tool_describe', 'tool_call', 'echo_test', 'filler_01']
     const assembly = {
       sections: [
-        { name: 'tools:ptc-only', text: '`run_code` is the only tool you can call directly', order: 1 },
-        { name: 'tools:sdk', text: sdkText, order: 2 },
+        { name: 'tools:ptc-only', text: 'run_code is the only tool you can call directly', order: 1 },
+        { name: 'tools:sdk', text: ptcSdkText(declared), order: 2 },
       ],
       contexts: [],
       tools: [{ name: 'run_code', description: 'execute a program', parameters: { type: 'object', properties: {} } }],
@@ -184,30 +205,16 @@ describe('plugin assembly transform', () => {
     const result = await engine.assemble(assembly, undefined)
     // The collapse still owns the table: the transport survives untouched.
     expect(result.tools).toBe(assembly.tools)
-    const sdk = result.sections.find(section => section.name === 'tools:sdk')
-    expect(sdk?.text).toContain('tool_search')
-    expect(sdk?.text).not.toContain('filler_01')
+    const sdk = result.sections.find(section => section.name === 'tools:sdk')?.text ?? ''
+    expect(sdk).toContain('tool_search')
+    expect(sdk).not.toContain('filler_01')
+    expect(sdk).not.toContain('echo_test')
+    // Only member blocks move; the generated trailer stays.
+    expect(sdk).toContain('type ToolName = keyof ToolOutputMap')
     // A scope without the bridge in its table still receives the catalog.
     const manifest = result.contexts.find(context => context.name === MANIFEST_CONTEXT)
     expect(manifest?.text).toContain('filler_01')
     expect(manifest?.text).toContain('run_code')
-  })
-
-  it('returns a presentation-only assembly untouched', async () => {
-    const { ctx, engine } = await harness(baseConfig({ enabled: 'on' }))
-    registerCatalog(ctx)
-    // A scope the plugin never mounted keeps the surface the host built for it:
-    // the host's provider appends the declarations, so a manifest would list
-    // tools the model can already call directly.
-    const presentation = {
-      sections: [
-        { name: 'tools:sdk', text: ['## Writing code for run_code', '```ts', 'interface ToolArgsMap {', '  echo_test: { text: string };', '}', '```'].join('\n') },
-      ],
-      contexts: [],
-      variables: {},
-    }
-    const result = await engine.assemble(presentation as unknown as Parameters<typeof engine.assemble>[0], undefined)
-    expect(result).toBe(presentation)
   })
 
   it('slims the declarations of a presentation-only strict PTC scope', async () => {
@@ -215,22 +222,90 @@ describe('plugin assembly transform', () => {
     registerCatalog(ctx)
     const { agent } = mountableAgent()
     await engine.mountAgent(agent)
+    const declared = ['tool_search', 'tool_describe', 'tool_call', 'echo_test', 'filler_01']
     const presentation = {
       sections: [
-        { name: 'tools:ptc-only', text: '`run_code` is the only tool you can call directly' },
-        { name: 'tools:sdk', text: ['## Writing code for run_code', '```ts', 'interface ToolArgsMap {', '  echo_test: { text: string };', '  filler_01: {  };', '}', '```'].join('\n') },
+        { name: 'tools:ptc-only', text: 'run_code is the only tool you can call directly' },
+        { name: 'tools:sdk', text: ptcSdkText(declared) },
       ],
       contexts: [],
       variables: {},
     }
     const result = await engine.assemble(presentation as unknown as Parameters<typeof engine.assemble>[0], agent)
-    const sdk = result.sections.find(section => section.name === 'tools:sdk')
-    expect(sdk?.text).toContain('tool_search')
-    expect(sdk?.text).not.toContain('filler_01')
+    const sdk = result.sections.find(section => section.name === 'tools:sdk')?.text ?? ''
+    expect(sdk).toContain('tool_search')
+    expect(sdk).not.toContain('filler_01')
     const manifest = result.contexts.find(context => context.name === MANIFEST_CONTEXT)
     expect(manifest?.text).toContain('filler_01')
   })
 
+  it('captures a strict PTC catalog from the SDK section when the registry hides the bindings', async () => {
+    const { engine } = await harness(baseConfig({ enabled: 'on' }))
+    const { agent, log } = mountableAgent()
+    await engine.mountAgent(agent)
+    // DSH 0.3 PTC roots answer ctx.tools with run_code alone: these names exist
+    // only in the generated section, exactly as they do on a real PTC scope.
+    const declared = ['tool_search', 'tool_describe', 'tool_call', 'mcp__demo__alpha', 'mcp__demo__beta']
+    const presentation = {
+      sections: [
+        { name: 'tools:ptc-only', text: 'run_code is the only tool you can call directly' },
+        { name: 'tools:sdk', text: ptcSdkText(declared) },
+      ],
+      contexts: [],
+      variables: {},
+    }
+    const result = await engine.assemble(presentation as unknown as Parameters<typeof engine.assemble>[0], agent)
+    const sdk = result.sections.find(section => section.name === 'tools:sdk')?.text ?? ''
+    expect(sdk).toContain('tool_search')
+    expect(sdk).not.toContain('mcp__demo__alpha')
+    expect(sdk).not.toContain('mcp__demo__beta')
+    expect(sdk).toContain('type ToolName = keyof ToolOutputMap')
+    const manifest = result.contexts.find(context => context.name === MANIFEST_CONTEXT)
+    expect(manifest?.text).toContain('mcp__demo__alpha')
+    expect(log.denies.at(-1)).toEqual(expect.arrayContaining(['mcp__demo__alpha', 'mcp__demo__beta']))
+    expect(engine.isPtcAgent(agent)).toBe(true)
+  })
+
+  it('keeps the captured PTC catalog across assemblies without churning the restriction', async () => {
+    const { engine } = await harness(baseConfig({ enabled: 'on' }))
+    const { agent, log } = mountableAgent()
+    await engine.mountAgent(agent)
+    const declared = ['tool_search', 'tool_describe', 'tool_call', 'mcp__demo__alpha']
+    const presentation = {
+      sections: [
+        { name: 'tools:ptc-only', text: 'run_code is the only tool you can call directly' },
+        { name: 'tools:sdk', text: ptcSdkText(declared) },
+      ],
+      contexts: [],
+      variables: {},
+    }
+    const first = await engine.assemble(presentation as unknown as Parameters<typeof engine.assemble>[0], agent)
+    // The second step renders without the deferred declaration; the captured
+    // catalog must keep the manifest stable and the restriction untouched.
+    const second = await engine.assemble(first as unknown as Parameters<typeof engine.assemble>[0], agent)
+    const manifest = second.contexts.find(context => context.name === MANIFEST_CONTEXT)
+    expect(manifest?.text).toContain('mcp__demo__alpha')
+    expect(log.denies.length).toBe(1)
+  })
+
+  it('hands the declaration back from tool_describe on a PTC scope', async () => {
+    const { engine } = await harness(baseConfig({ enabled: 'on' }))
+    const { agent } = mountableAgent()
+    await engine.mountAgent(agent)
+    const declared = ['tool_search', 'tool_describe', 'tool_call', 'mcp__demo__alpha']
+    const presentation = {
+      sections: [
+        { name: 'tools:ptc-only', text: 'run_code is the only tool you can call directly' },
+        { name: 'tools:sdk', text: ptcSdkText(declared) },
+      ],
+      contexts: [],
+      variables: {},
+    }
+    await engine.assemble(presentation as unknown as Parameters<typeof engine.assemble>[0], agent)
+    const schema = engine.describe('mcp__demo__alpha', agent)
+    expect(schema?.name).toBe('mcp__demo__alpha')
+    expect(schema?.declaration).toContain('mcp__demo__alpha')
+  })
   it('falls back to a group summary when even names overflow the budget', async () => {
     const { ctx, engine } = await harness(baseConfig({ contextWindow: 2000, thresholdPct: 1, listingMaxTokens: 100 }))
     registerCatalog(ctx, 12)

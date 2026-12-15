@@ -20,7 +20,7 @@ export const SDK_SECTION = 'tools:sdk'
  * this scope rejects.
  */
 export const PTC_MANIFEST_HEADER =
-  'Deferred tool catalog — these tools are NOT declared in the generated SDK. Inside run_code, call `await tools.tool_search({ query })` to rank them and `await tools.tool_describe({ name })` to load a schema, then invoke one with `await tools.<name>({ ... })`. A searched, described, or called tool is declared in your SDK for later turns.'
+  'Deferred tool catalog — these tools are NOT declared in the generated SDK. Inside run_code, call `await tools.tool_search({ query })` to rank them and `await tools.tool_describe({ name })` to load its declaration, then invoke one with `await tools.<name>({ ... })` from a later turn. A searched or described tool is declared in your SDK again for later turns.'
 
 /** One entry of the declaration list the PTC generators consume. */
 export type SdkSchema = ToolSchema & { readonly output: unknown }
@@ -132,4 +132,142 @@ export async function applySdkSection<T extends PromptPresentation>(
     ...assembly,
     sections: assembly.sections.map(entry => (entry.name === SDK_SECTION ? { ...entry, text } : entry)),
   } as T
+}
+
+/** One tool declaration parsed out of a generated `tools:sdk` section. */
+export interface SdkDeclaration {
+  /** The tool name, as declared in the generated `ToolArgsMap`. */
+  readonly name: string
+  /** The JSDoc summary the host rendered above the declaration, if any. */
+  readonly description: string
+  /** The exact `ToolArgsMap` member block, including its indentation. */
+  readonly declaration: string
+}
+
+/** A member line of a generated interface: two-space indent, `name:` or `name?:`. */
+const MEMBER_START = /^ {2}([A-Za-z_][A-Za-z0-9_]*)\??: /
+/** The opening line of a JSDoc block on a generated member (member level). */
+const DOC_OPEN = /^ {2}\/\*\*/
+/** The closing line of a JSDoc block. */
+const DOC_CLOSE = /\*\/\s*$/
+
+/** One parsed member of a generated interface. */
+interface SdkMember {
+  readonly name: string
+  readonly lines: readonly string[]
+  readonly doc: readonly string[]
+}
+
+/**
+ * Locate one generated interface by the line that opens it and the `}` line
+ * that closes it. Generated members are indented, so only the interface's own
+ * closing brace sits at column zero.
+ * @param lines - the section text split into lines.
+ * @param name - interface name (`ToolArgsMap` or `ToolOutputMap`).
+ * @returns the opening and closing line indexes, or undefined when absent.
+ */
+function interfaceRange(lines: readonly string[], name: string): { open: number; close: number } | undefined {
+  const open = lines.findIndex(line => line.trim() === `interface ${name} {`)
+  if (open < 0) return undefined
+  const close = lines.findIndex((line, index) => index > open && line === '}')
+  if (close < 0) return undefined
+  return { open, close }
+}
+
+/**
+ * Split one interface body into member blocks, attaching each preceding JSDoc
+ * comment to its member.
+ * @param body - the interface body lines, without the brace lines.
+ * @returns member blocks in declaration order.
+ */
+function sdkMembers(body: readonly string[]): SdkMember[] {
+  const members: SdkMember[] = []
+  let doc: string[] = []
+  let inDoc = false
+  let current: { name: string; lines: string[]; doc: string[] } | undefined
+  for (const line of body) {
+    if (inDoc) {
+      doc.push(line)
+      if (DOC_CLOSE.test(line)) inDoc = false
+      continue
+    }
+    if (DOC_OPEN.test(line)) {
+      doc.push(line)
+      inDoc = !DOC_CLOSE.test(line)
+      continue
+    }
+    const match = MEMBER_START.exec(line)
+    if (match !== null) {
+      if (current !== undefined) members.push(current)
+      current = { name: match[1] ?? '', lines: [...doc, line], doc }
+      doc = []
+      continue
+    }
+    if (current !== undefined) current.lines.push(line)
+    else if (line.trim() !== '') doc = []
+  }
+  if (current !== undefined) members.push(current)
+  return members
+}
+
+/**
+ * Flatten one JSDoc block into a single-line description.
+ * @param doc - the comment lines, as rendered in the section.
+ * @returns the description text, or `''` when the member carries none.
+ */
+function sdkDescription(doc: readonly string[]): string {
+  const text = doc
+    .map(line => line.replace(/^\s*\/\*\*/, '').replace(/\*\/\s*$/, '').replace(/^\s*\*\s?/, ''))
+    .join(' ')
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * Parse the declarations a strict `ptc` section lists. A PTC root answers
+ * `ctx.tools` with the `run_code` transport alone, so this rendered section is
+ * the only surface that carries the program bindings' names and declarations.
+ * @param text - the resolved `tools:sdk` section text.
+ * @returns the declared tools in section order; empty when the section has no
+ *   recognizable `ToolArgsMap`.
+ */
+export function parseSdkDeclarations(text: string): SdkDeclaration[] {
+  const lines = text.split('\n')
+  const range = interfaceRange(lines, 'ToolArgsMap')
+  if (range === undefined) return []
+  return sdkMembers(lines.slice(range.open + 1, range.close)).map(member => ({
+    name: member.name,
+    description: sdkDescription(member.doc),
+    declaration: member.lines.join('\n'),
+  }))
+}
+
+/**
+ * Rewrite one generated interface to keep only the members named in `keep`.
+ * @param text - the section text.
+ * @param name - interface name.
+ * @param keep - member names to keep.
+ * @returns the rewritten text, or the input when the interface is absent.
+ */
+function filterInterface(text: string, name: string, keep: ReadonlySet<string>): string {
+  const lines = text.split('\n')
+  const range = interfaceRange(lines, name)
+  if (range === undefined) return text
+  const kept = sdkMembers(lines.slice(range.open + 1, range.close))
+    .filter(member => keep.has(member.name))
+    .flatMap(member => member.lines)
+  return [...lines.slice(0, range.open + 1), ...kept, ...lines.slice(range.close)].join('\n')
+}
+
+/**
+ * Drop the declarations of deferred tools from a rendered `tools:sdk` section.
+ * Every kept member block stays byte-identical to the host's own rendering,
+ * which a re-render from catalog rows cannot guarantee: a PTC scope exposes no
+ * parameter schemas for its bindings.
+ * @param text - the resolved `tools:sdk` section text.
+ * @param keep - tool names that stay declared.
+ * @returns the filtered section text (the input when nothing was filtered).
+ */
+export function filterSdkDeclarations(text: string, keep: ReadonlySet<string>): string {
+  // The output map mirrors the argument map by name; both must drop a member.
+  return filterInterface(filterInterface(text, 'ToolOutputMap', keep), 'ToolArgsMap', keep)
 }

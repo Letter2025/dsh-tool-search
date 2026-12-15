@@ -71,6 +71,11 @@ export interface CatalogEntry {
   readonly description: string
   readonly parameters: ToolSchema['parameters']
   readonly group: string | undefined
+  /**
+   * The exact declaration block, when the catalog was parsed out of a strict
+   * `ptc` scope's generated SDK section instead of the registry.
+   */
+  readonly declaration?: string
 }
 
 /** One rerank result projected back onto its catalog entry. */
