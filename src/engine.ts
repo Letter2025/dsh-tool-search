@@ -9,7 +9,7 @@ import { BRIDGE_NAMES } from './bridge.ts'
 import { keywordSearch, searchCatalog } from './matcher.ts'
 import { RuntimeConfigStore } from './config.ts'
 import { applyDisclosure, budgetFor, computeDisclosure, computeTier, withManifest, type DisclosureResult } from './disclosure.ts'
-import { isPtcOnlyAssembly, transportNamesIn } from './ptc.ts'
+import { isPtcOnlyAssembly, PTC_TRANSPORT_TOOL, transportNamesIn } from './ptc.ts'
 import { applySdkSection, filterSdkDeclarations, parseSdkDeclarations, PTC_MANIFEST_HEADER, SDK_SECTION, sdkSchemas } from './sdk.ts'
 import { estimateTokens } from './catalog.ts'
 import { buildGroupedManifest } from './groups.ts'
@@ -425,7 +425,21 @@ export class ToolSearchEngine {
       const cached = this.mountedRows.get(agent)
       if (cached !== undefined) return cached
     }
-    return snapshotCatalog(this.ctx.tools.getAll(agent), groups)
+    return this.catalogSnapshot(agent, groups)
+  }
+
+  /**
+   * Snapshot one scope's catalog, leaving the host's PTC program entry out.
+   * A strict `ptc` root answers `ctx.tools` with its `run_code` transport
+   * alone; that entry is the model's direct-call surface, not a deferred tool
+   * the bridge may list or a restriction may name (`tools.restrict()` rejects
+   * the reserved name).
+   * @param agent - the scope to read, or undefined for the global view.
+   * @param groups - configured groups used to annotate each row.
+   * @returns catalog rows in registry order, without the PTC transport entry.
+   */
+  private catalogSnapshot(agent: Agent | undefined, groups: readonly ToolGroupSpec[]): CatalogEntry[] {
+    return snapshotCatalog(this.ctx.tools.getAll(agent), groups).filter(row => row.name !== PTC_TRANSPORT_TOOL)
   }
 
   /**
@@ -440,7 +454,7 @@ export class ToolSearchEngine {
     // A strict `ptc` agent keeps the catalog captured from its SDK section: the
     // root never reports the bindings, so re-reading would erase the catalog and
     // drop the restriction with it.
-    if (!this.ptcAgents.has(agent)) this.mountedRows.set(agent, snapshotCatalog(this.ctx.tools.getAll(agent), groups))
+    if (!this.ptcAgents.has(agent)) this.mountedRows.set(agent, this.catalogSnapshot(agent, groups))
     const rows = this.mountedRows.get(agent) ?? []
     const decision = await this.decide(agent, rows, runtime.config)
     if (decision === undefined) return
@@ -507,7 +521,9 @@ export class ToolSearchEngine {
     const global = new Set(this.ctx.tools.getAll().map(tool => tool.name))
     // A strict `ptc` root reports only the transport, so its bindings never
     // reach the global listing; every name in that catalog is a registration.
-    const deny = rows.filter(entry => !allowed.has(entry.name) && (ptc || global.has(entry.name))).map(entry => entry.name)
+    const deny = rows
+      .filter(entry => !allowed.has(entry.name) && entry.name !== PTC_TRANSPORT_TOOL && (ptc || global.has(entry.name)))
+      .map(entry => entry.name)
     // An assembly runs every step; an unchanged deny set must not churn the
     // registry (each change emits `tools/change` to every listener).
     if (sameNames(this.mounts.get(agent)?.deny, deny)) return
@@ -555,6 +571,10 @@ export class ToolSearchEngine {
     const known = new Set(rows.map(row => row.name))
     const merged = [...rows]
     for (const declaration of declarations) {
+      // The SDK renders program bindings, never the `run_code` transport; guard
+      // the catalog anyway so a host that declares it cannot turn the reserved
+      // entry into a deferred tool.
+      if (declaration.name === PTC_TRANSPORT_TOOL) continue
       if (known.has(declaration.name)) continue
       known.add(declaration.name)
       merged.push({
