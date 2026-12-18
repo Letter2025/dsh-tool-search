@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 // dsh-llm 0.1.2 renamed the call-id brand `CallId` -> `ToolCallId`.
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolBatchInput, type ToolBatchResult, type ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { SearchOutcome } from './types.ts'
+import type { SearchOutcome, WarmMode } from './types.ts'
 
 /** The three bridge tool names; always eager and never callable through `tool_call`. */
 export const BRIDGE_NAMES = ['tool_search', 'tool_describe', 'tool_call'] as const
@@ -22,7 +22,7 @@ export interface BridgeDeps {
    */
   ptc(agent: ToolRunContext['agent']): boolean
   /** Inject tools into the session's visible set for subsequent turns. */
-  warm(names: readonly string[], agent: ToolRunContext['agent']): void | Promise<void>
+  warm(names: readonly string[], agent: ToolRunContext['agent'], mode?: WarmMode): void | Promise<void>
   /**
    * Run a dispatch with the agent's deferred-tool restriction lifted, so a tool
    * the model can no longer call directly stays reachable through `tool_call`.
@@ -63,7 +63,7 @@ export function registerBridgeTools(ctx: Context, deps: BridgeDeps): () => void 
   const disposers = [
     ctx.tools.register(defineTool({
       name: 'tool_search',
-      description: 'Search the deferred tool catalog (tools hidden to save tokens) and return ranked matches. Matches are injected into the visible context for later turns. Ranking uses the configured rerank matcher with a keyword fallback.',
+      description: 'Search the deferred tool catalog (tools hidden to save tokens) and return ranked matches. Matches fill free warm slots in the visible context for later turns without evicting tools already warm. Ranking uses the configured rerank matcher with a keyword fallback.',
       parameters: {
         query: { type: 'string', required: true },
         limit: { type: 'integer' },
@@ -73,7 +73,7 @@ export function registerBridgeTools(ctx: Context, deps: BridgeDeps): () => void 
         const { query, limit } = args as { query: string; limit?: number }
         try {
           const outcome = await deps.search(query, limit, exec.agent)
-          await deps.warm(outcome.matches.map(match => match.name), exec.agent)
+          await deps.warm(outcome.matches.map(match => match.name), exec.agent, 'fill')
           const payload: Record<string, unknown> = { matches: outcome.matches, mode: outcome.mode }
           if (outcome.hint !== undefined) payload.hint = outcome.hint
           return JSON.stringify(payload)

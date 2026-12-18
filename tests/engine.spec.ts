@@ -525,6 +525,36 @@ describe('dynamic injection (warm set)', () => {
     expect(names).toContain('filler_02')
     expect(names).not.toContain('filler_01')
   })
+
+  it('fills only free warm slots on search without evicting existing tools', async () => {
+    const { ctx, engine } = await harness(baseConfig({ maxWarmTools: 3 }))
+    registerCatalog(ctx)
+    const agent = fakeAgent()
+    engine.warmTools(agent, ['filler_09'])
+    await executeOne(ctx, {
+      callId: ToolCallId('w3'),
+      name: 'tool_search',
+      arguments: { query: 'filler', limit: 5 },
+      signal: callSignal(),
+      agent,
+    })
+    expect(engine.warmNamesFor(agent)).toEqual(['filler_09', 'filler_01', 'filler_02'])
+  })
+
+  it('leaves a full warm set unchanged after tool_search', async () => {
+    const { ctx, engine } = await harness(baseConfig({ maxWarmTools: 2 }))
+    registerCatalog(ctx)
+    const agent = fakeAgent()
+    engine.warmTools(agent, ['filler_09', 'filler_10'])
+    await executeOne(ctx, {
+      callId: ToolCallId('w4'),
+      name: 'tool_search',
+      arguments: { query: 'filler', limit: 3 },
+      signal: callSignal(),
+      agent,
+    })
+    expect(engine.warmNamesFor(agent)).toEqual(['filler_09', 'filler_10'])
+  })
 })
 
 describe('agent-level tool restrictions', () => {

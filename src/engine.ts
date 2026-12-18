@@ -22,6 +22,7 @@ import type {
   ToolSearchConfig,
   UpdateConfigInput,
   UpdateConfigResult,
+  WarmMode,
 } from './types.ts'
 import { validateGroups } from './groups.ts'
 
@@ -218,8 +219,8 @@ export class ToolSearchEngine {
   /**
    * Search the deferred catalog. Uses the configured rerank matcher when
    * present; falls back to keyword matching when absent or on rerank failure,
-   * so `tool_search` never dead-ends. Also warms the matched tools into the
-   * session's visible set (dynamic injection).
+   * so `tool_search` never dead-ends. Also fills free warm slots with the
+   * matched tools (dynamic injection); tools already warm are never evicted.
    * @param query - the model's search query.
    * @param limit - requested result count (clamped to config bounds).
    * @param scope - the calling agent.
@@ -235,7 +236,7 @@ export class ToolSearchEngine {
     const matcher = runtime.config.matcher
     if (matcher === undefined) {
       const matches = keywordSearch(query, deferred, bounded)
-      this.warmTools(agent, matches.map(match => match.name))
+      this.warmTools(agent, matches.map(match => match.name), 'fill')
       return {
         matches,
         mode: 'keyword',
@@ -244,12 +245,12 @@ export class ToolSearchEngine {
     }
     try {
       const matches = await searchCatalog(matcher, query, deferred, bounded, this.config.matcherTimeoutMs)
-      this.warmTools(agent, matches.map(match => match.name))
+      this.warmTools(agent, matches.map(match => match.name), 'fill')
       return { matches, mode: 'rerank' }
     } catch (error) {
       this.ctx.logger.warn(`dsh-tool-search: rerank failed, falling back to keyword matching: ${errorMessage(error)}`)
       const matches = keywordSearch(query, deferred, bounded)
-      this.warmTools(agent, matches.map(match => match.name))
+      this.warmTools(agent, matches.map(match => match.name), 'fill')
       return {
         matches,
         mode: 'keyword',
@@ -366,18 +367,32 @@ export class ToolSearchEngine {
   }
 
   /**
-   * Add tools to a session's warm set, LRU-bounded by `maxWarmTools`. Warm
-   * tools are injected into the visible context on subsequent assemblies.
+   * Add tools to a session's warm set, bounded by `maxWarmTools`. With `lru`
+   * (the default), new tools evict the least-recently-warmed ones beyond the
+   * cap. With `fill`, only free slots are filled in result order: existing
+   * warm tools are never evicted or reordered, and names already warm are
+   * skipped. Warm tools are injected into the visible context on subsequent
+   * assemblies.
    * @param agent - the owning agent (warmth is per session).
    * @param names - tool names to warm.
+   * @param mode - `lru` for explicit describe/call and preload; `fill` for search.
    */
-  warmTools(agent: Agent | undefined, names: readonly string[]): void {
+  warmTools(agent: Agent | undefined, names: readonly string[], mode: WarmMode = 'lru'): void {
     const session = agent?.session
     if (session === undefined || names.length === 0) return
     let set = this.warm.get(session.id)
     if (set === undefined) {
       set = new Map<string, number>()
       this.warm.set(session.id, set)
+    }
+    if (mode === 'fill') {
+      if (set.size >= this.config.maxWarmTools) return
+      for (const name of names) {
+        if (set.has(name)) continue
+        if (set.size >= this.config.maxWarmTools) break
+        set.set(name, ++this.warmSeq)
+      }
+      return
     }
     for (const name of names) {
       set.set(name, ++this.warmSeq)

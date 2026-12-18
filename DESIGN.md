@@ -88,17 +88,20 @@ manifest 估 token ≤ budget      → Tier 1：桥 + 分组清单
 
 - `tool_search(query, limit?)`：目录（name+description+组）送 rerank 排序 → top-K。
   未配置 matcher 或 rerank 失败 → **关键词兜底**（精确名 > 名字子串 > 描述词，零依赖），
-  返回 `{matches, mode: 'rerank'|'keyword', hint?}`。**命中工具全部 warm 进会话可见集**。
+  返回 `{matches, mode: 'rerank'|'keyword', hint?}`。**命中工具按排名填空 warm 位（不淘汰已有 warm 工具）**。
 - `tool_describe(name)`：返回单个工具的完整 schema（含 parameters），并 **warm 该工具**。
 - `tool_call(name, arguments)`：校验名字 ∈ 目录且非桥本身 → `ctx.tools.execute` 以
   真实名执行（`callId = CallId('<外层callId>:tool:<name>')`）→ 返回 `{ok, value|error}`，
   并 **warm 该工具**。审批/守卫/事件全部对着真实工具名，与 Hermes unwrap 语义一致。
 
-**warm 集 = 动态注入机制**：每次 `tool_search`/`tool_describe`/`tool_call` 命中的工具
-加入会话的 warm 集（按 sessionId 隔离），下一轮起其完整 schema 直接出现在模型可见工具
-列表里（不再需要桥），LRU 上限 `maxWarmTools`（默认 8）防止无限膨胀。预加载（§4.6）
-也走 warm 集。这就是"工具动态注入上下文"：模型搜到一个工具 → 它进入上下文 → 后续轮
-原生调用。
+ **warm 集 = 动态注入机制**：`tool_search` 只把命中按顺序填入空位（不淘汰、不重排
+ 已有 warm 工具，已 warm 的名字跳过）；`tool_describe`/`tool_call` 把命中工具加入
+ 会话的 warm 集，超过 `maxWarmTools`（默认 8）时按 LRU 淘汰最久未用者。预加载（§4.6）
+ 也走 LRU。warm 集按 sessionId 隔离，下一轮起其完整 schema 直接出现在模型可见工具
+ 列表里（不再需要桥）。搜索只填空位的原因：一次搜索返回整页命中，若按 LRU 入集会瞬间
+ 把刚查看/调用过、正在使用的工具挤掉；真实使用续期可后续经宿主执行钩子补上，本修复
+ 不依赖它即可先解决抢占。这就是"工具动态注入上下文"：模型搜到一个工具 → 它进入上下文
+ → 后续轮原生调用。
 
 ### 4.3 配置
 
@@ -117,7 +120,7 @@ plugins:
     configScope: auto        # user | project | auto（auto = 项目文件存在则用项目）
     core: [todo_write]       # 额外永远直通的工具
     matcherTimeoutMs: 15000
-    maxWarmTools: 8          # warm 集 LRU 上限
+    maxWarmTools: 8          # warm 集上限（search 只填空位；describe/call/preload 满时 LRU 淘汰）
 ```
 
 **运行时文件 `dsh-tool-search.json`（技能写、用户可手改、mtime 热重载）**：
@@ -170,6 +173,7 @@ preload 开启 → 记警告并保持不激活（不 fail-loud，因配置可由
 | complete prompt 覆盖 sections | **清单挂 contexts**（实测修复：v0.1.0 清单从未渲染） |
 | 无 matcher 时搜索死路 | 关键词兜底（精确名>名字子串>描述），永不报错 |
 | 隐藏的工具永远找不到 | warm 机制：搜/查/调过的工具自动注入可见集 |
+| 一次搜索把刚用过的工具挤掉 | `tool_search` 只填空 warm 位、不淘汰；describe/call/preload 才按 LRU 淘汰 |
 | 配置改了不生效 | mtime 热重载 + 写入时主动失效 |
 | dsh 0.2.1-rc.3 上插件整体不加载 / 表改写失效 | 渲染器惰性解析（`dsh-tool-executor-ptc` → `dsh-tools` → `{}`）；`assembly.tools` 不存在时只改 `tools:sdk` 与 contexts，绝不读/写表 |
 | dsh 0.2.2-alpha.2 / 0.2.2-rc.1 / 0.2.2-rc.3 / 0.2.2-rc.5 上原生工具声明不再经过本插件 | 原生 schema 由宿主的 `ToolExecutor.describe()` 产出，瀑布只交出 `sections`/`contexts`/`variables`；插件把 `context.toolSet` 传进 `schemas()`/`get()` 保证不披露未准入工具，并只重写 `tools:sdk` 与目录 |
@@ -188,4 +192,5 @@ preload 开启 → 记警告并保持不激活（不 fail-loud，因配置可由
 - v0.1.15–v0.1.17：严格 PTC 支持（PR #14：从 `tools:sdk` 段读取被折叠作用域的目录；解析带引号的成员名并在每轮装配时合并晚注册绑定；经 `ctx.effect` 在插件卸载时解除已安装的限制）
 - v0.1.18：适配 dsh 0.3.0-rc.3（清单：`@deepseek-ai/dsh-*` 0.3.0-rc.3、cordis ~4.2.0、schemastery ~3.20.0，peer 保留旧范围并追加 `^0.3.0-rc.3`，`engines.dsh` 与 optional peer `@deepseek-ai/dsh-tool-registry-ptc` 同步追加；rc.2 → rc.3 与插件接缝相关的非注释源码改动只有 `tool-registry-native` 新增可选 `allow` 过滤（默认行为不变），其余为 cua/app-cast、preset `chat.patch.yml`、user-questions 超时、ui-approval/ui-user-questions、liveshare 与 extensions 目录等无关改动，tools / session / system-prompt / PTC / skill 源码零语义改动；新增 upgrade guide 为 `chat-tools`、`computer-use-skill`、`cua-default-enabled`；宿主 cordis 4.2.1 / schemastery 3.20.1 仍在 peer 的 `~4.2.0` / `~3.20.0` 范围内。代码：严格 PTC 首轮回归修复——PTC 根返回的 `run_code` 传输入口不再进入目录快照、SDK 合并或 `tools.restrict()`（后者拒绝保留的 PTC 程序入口），新增真实根的 first-turn 回归测试；同样需删锁文件与 `node_modules` 后重装）
 - v0.1.19：适配 dsh 0.3.0-rc.4（清单：`@deepseek-ai/dsh-*` 0.3.0-rc.4、cordis ~4.2.0、schemastery ~3.20.0，peer 保留旧范围并追加 `^0.3.0-rc.4`，`engines.dsh` 与 optional peer `@deepseek-ai/dsh-tool-registry-ptc` 同步追加；rc.3 → rc.4 仅 2 个提交：release 版本号与 `fix(bash)` 的运行时描述回移，非清单源码改动仅 `packages/shell/tool-bash/src/index.ts` 与 `packages/client/ui-tool/src/client/tool/models/terminal-card-model.ts`，无新增 upgrade guide，与本插件接缝无关；宿主 cordis 4.2.1 / schemastery 3.20.1 仍在 peer 的 `~4.2.0` / `~3.20.0` 范围内；同样需删锁文件与 `node_modules` 后重装）
+- v0.1.20：搜索只填空 warm 位（`warmTools` 新增 `fill` 模式），不淘汰已有 warm 工具；`tool_describe`/`tool_call`/preload 仍走 LRU。对应 issue #12 反馈（整页命中入集把刚用过的工具挤掉）
 - v0.2.0：`tools/change` 目录缓存、更多 rerank 端点兼容、web UI 状态显示

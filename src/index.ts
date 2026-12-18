@@ -77,8 +77,8 @@ export function apply(ctx: Context, config: ToolSearchConfig): ToolSearchEngine 
   const deps: BridgeDeps = {
     search: (query, limit, agent) => engine.search(query, limit, agent),
     describe: (name, agent) => engine.describe(name, agent),
-    warm: async (names, agent) => {
-      engine.warmTools(agent, names)
+    warm: async (names, agent, mode) => {
+      engine.warmTools(agent, names, mode)
       await engine.syncWarm(agent)
     },
     canCall: (name, agent) => {

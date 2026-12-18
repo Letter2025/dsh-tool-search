@@ -65,6 +65,9 @@ export interface SearchOutcome {
   readonly hint?: string
 }
 
+/** How a warm insertion treats a full warm set: evict the oldest, or only fill free slots. */
+export type WarmMode = 'lru' | 'fill'
+
 /** One catalog row: schema fields plus its resolved group (if any). */
 export interface CatalogEntry {
   readonly name: string

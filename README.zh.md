@@ -34,7 +34,7 @@ dsh plugin --profile web add dsh-tool-search
 
 预算 = `min(thresholdPct% × 上下文窗口, listingMaxTokens)`，每轮重算。清单挂在 runtime context 上，不会被 complete prompt 组合丢弃。
 
-**动态注入**：搜索、查看或调用某个延迟工具后，该工具会进入会话的可见集（LRU 上限 `maxWarmTools`），完整 schema 注入后续轮次的上下文——模型按需把工具拉进上下文，而不是永远堆着全部工具。
+**动态注入**：搜索只把命中填入会话可见集的空闲 warm 位；查看或调用某个延迟工具会把它加入 warm 集（超过 `maxWarmTools` 时 LRU 淘汰）。warm 工具的完整 schema 注入后续轮次的上下文——模型按需把工具拉进上下文，而不是永远堆着全部工具。
 
 `tool_call` 执行时，插件以**真实工具名**走 `ctx.tools.execute`——审批、守卫、会话事件全部对着底层工具，永远不是桥本身。`tool_search` 用配置的 rerank 模型排序；未配置 matcher 或 rerank 失败时降级为**关键词匹配**（精确名 > 名字词 > 描述词），永不报错。
 
@@ -58,7 +58,7 @@ dsh plugin --profile web add dsh-tool-search
     listingMaxTokens: 4000
     configScope: auto    # user | project | auto（存在项目文件时优先）
     core: [todo_write]   # 额外永远直通的工具
-    maxWarmTools: 8      # 动态注入工具的 LRU 上限
+    maxWarmTools: 8      # 动态注入工具上限（搜索只填空位；查看/调用满时 LRU 淘汰）
 ```
 
 工具分组、匹配器和预加载放在运行时文件（用户级为 `~/.dsh/dsh-tool-search.json`）：
@@ -91,7 +91,7 @@ dsh plugin --profile web add dsh-tool-search
 
 | 工具 | 作用 |
 | --- | --- |
-| `tool_search(query, limit?)` | 搜索延迟目录（rerank，关键词兜底），返回排序后的 `{name, description, group}` 匹配；命中工具注入可见上下文 |
+| `tool_search(query, limit?)` | 搜索延迟目录（rerank，关键词兜底），返回排序后的 `{name, description, group}` 匹配；命中工具填入可见上下文的空 warm 位，不淘汰已有 warm 工具 |
 | `tool_describe(name)` | 加载单个延迟工具的完整 schema；该工具注入可见上下文 |
 | `tool_call(name, arguments)` | 以真实工具名调用延迟工具；审批/守卫/事件都走真实工具；该工具注入可见上下文 |
 
@@ -102,6 +102,7 @@ dsh plugin --profile web add dsh-tool-search
 - **PTC（`run_code`）作用域保留传输工具，不保留声明。** 这类作用域的线上工具表已被 `dsh-tools` 折叠成只剩 `run_code`，所有声明挪进 `tools:sdk` 提示词段——那正是要瘦身的 token 所在。插件因此不改工具表（改写会把 `run_code` 从提示词里抹掉），而是重渲染该段：只声明 eager 核心加桥工具，并把延迟目录以 `run_code` 版表头注入运行时上下文。段所用的生成器从段文本自身判定（`interface ToolArgsMap` = TypeScript，`TypedDict` = Python）；无法识别的文本整段放行，绝不用错语言重写。`both` 模式下 `run_code` 保持 eager（桥也拒绝按名调用它）并同样重写声明；native 会话不受影响。
 - **dsh 0.2.1-rc.3 挪动了两个接缝。** PTC 渲染器搬到 `@deepseek-ai/dsh-tool-executor-ptc`，`@deepseek-ai/dsh-tools` 不再导出它们，因此改为运行时动态导入：新包优先、`dsh-tools` 兜底；两个都不在的宿主按"关闭声明重写"加载，而不是让整个依赖图导入失败。该版本还只把 `sections`/`contexts`/`variables` 交给瀑布、工具表由宿主在之后追加，所以没有自带工具表的装配会原样返回：这类宿主上本插件提供声明重写与目录注入，工具表瘦身只对更早版本生效。 到 0.2.1-rc.4 / 0.2.2-alpha.2 / 0.2.2-rc.1 / 0.2.2-rc.3 / 0.2.2-rc.5 这条分工彻底化：原生 schema 归宿主的工具执行器所有，步骤的 `ResolvedToolSet`（`context.toolSet`）会传进每一处目录与声明查询，未准入该步骤的工具不会被披露。0.2.2-rc.1、0.2.2-rc.3 与 0.2.2-rc.5 都没有改动这些接缝——rc.3 对 tools 的改动（审批与守卫的结构化 error 身份、`ToolContextUnavailableError`、并发安全声明）与 rc.5 新增的 `CONTENT_REFUSED` LLM 失败码都是新增能力——因此 v0.1.10、v0.1.11 与 v0.1.12 都只是清单升级。
 - 关键词匹配只作为**兜底**：rerank 是首选排序，未配置 matcher 或 rerank 失败时降级（精确名 > 名字词 > 描述词），搜索永不报错。
+- **搜索只填空位，不淘汰已有工具。** `tool_search` 一次返回整页命中，若也按 LRU 入集，会把模型刚查看或调用过的工具挤掉。因此搜索只按排名填空闲 warm 位，不动已有 warm 条目；`tool_describe`、`tool_call` 与预加载仍按 `maxWarmTools` 走 LRU。
 - **dsh 0.3.0-rc.1 把「按步骤定工具」换成了「按 Agent 定工具」，所以插件改为把目录挂到 Agent 上，而不是改工具表。** provider 为每个 Agent 添加 tools，`ctx.tools` 只负责路由；tool executor 变成根注册表，于是瀑布依旧拿不到工具表（只有 `sections`/`contexts`/`variables`），表由宿主自己在其后追加。插件因此用 `agent.ctx.tools.restrict()` 限制该 Agent，且只过滤它**继承**来的工具、绝不动自己注册的那些，并在 `tool_call` 期间解除该限制，使嵌套执行重新进入注册表时被搜索到的工具已经可用。该限制同样会触发 `tools/change`，所以插件自己引发的那次刷新会被丢弃，不会自我级联。`ctx.tools.execute` 现在只有批量形态（`calls`/`signal`/`agent`，没有单调用形态，也不需要双重断言），`ToolCallParent` 携带的是 `host` 目标而不是序列化的调用，PTC 渲染器迁到 `@deepseek-ai/dsh-tool-registry-ptc`（原 `-tool-executor-ptc`）。因此工具表瘦身只对「装配里仍自带工具表」的宿主生效；不带表的装配只得到声明重写与目录注入。dsh 0.3.0-rc.2 没有改动这些接缝——`packages/` 里仅有的非注释源码改动是 cua bundle 迁移、plugin-manager 与 `official-bundles` 的新增，以及 `agent-loop` 把 rc.1 对 `agents` 配置的直接拒绝改为忽略并告警——因此 v0.1.14 也只是清单升级。
 - **严格 PTC 作用域里的 `run_code` 是传输入口，不是延迟绑定。** PTC 根注册表对 `ctx.tools.getAll(agent)` 只返回它的程序入口（`run_code`），而 `tools.restrict()` 拒绝保留的 PTC 程序入口。插件因此在合并 SDK 声明之前就把该入口从目录快照里剔除，且限制里绝不点名它，新建的严格 PTC Agent 首轮即可正常装配，不再报 `tools.restrict() cannot name reserved PTC program entry "run_code"`。dsh 0.3.0-rc.3 没有改动这些接缝——`packages/` 里仅有的非注释源码改动是 computer-use/app-cast、preset 的 `chat.patch.yml`、`tool-registry-native` 的可选 `allow` 过滤、ui-approval 的拒绝倒计时、user-questions 超时链路、liveshare 端点分类与 extensions 目录——因此 v0.1.18 只是清单升级加这次回归修复。dsh 0.3.0-rc.4 同样没有改动这些接缝——rc.3 → rc.4 之间只有发版版本号提升与一次 `fix(bash)` 回移（tool-bash 运行时描述、terminal-card-model），无新增升级指南——因此 v0.1.19 也只是清单升级。
 - **清单改用 `engines.dsh` 声明兼容范围，而不是让 peer 范围代表兼容性。** 0.3.0 给 PTC 包改了名，旧名 `@deepseek-ai/dsh-tool-executor-ptc` 没有 0.3 线可指——对它写任何 0.3 范围都是假的——而安装期闸门优先读 `engines.dsh`，只有该字段缺失时才回落到所有 peer（含 optional）。把支持的宿主版本线只在一个地方写清，就不会因为一个已被替换的包名而被拒绝安装。
