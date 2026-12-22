@@ -633,6 +633,9 @@ describe('agent-level tool restrictions', () => {
     await engine.mountAgent(agent)
     const installs = log.denies.length
     expect(installs).toBeGreaterThan(0)
+    // A real registry change is what triggers a remount whose fresh restriction
+    // emits `tools/change` again; that self-emission must not cascade.
+    ctx.tools.register(filler(20))
     ctx.emit('tools/change')
     await new Promise(resolve => setTimeout(resolve, 20))
     // One external change remounts once; the engine's own restriction must not

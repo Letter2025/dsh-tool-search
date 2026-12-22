@@ -174,6 +174,7 @@ preload 开启 → 记警告并保持不激活（不 fail-loud，因配置可由
 | 无 matcher 时搜索死路 | 关键词兜底（精确名>名字子串>描述），永不报错 |
 | 隐藏的工具永远找不到 | warm 机制：搜/查/调过的工具自动注入可见集 |
 | 一次搜索把刚用过的工具挤掉 | `tool_search` 只填空 warm 位、不淘汰；describe/call/preload 才按 LRU 淘汰 |
+| 同会话连续 `tools/change` / 装配重入时限制被清掉、目录缩水成当前可见集（issue #15：工具数 44→315 持续 13 步、manifest 反转） | 同一 Agent 的 remount/assemble/syncWarm 走串行 lane；`refreshAgents` single-flight + 合并队列；目录快照 = 已知行 ∪ scoped 视图 ∪ 未加限制清单；安装限制不再先 clear；延迟 `tool_call` 用 `exposed` 计数暂停重装、结束按脏标记重算；`installRestriction` 统一守卫 disposed/live/exposed |
 | 配置改了不生效 | mtime 热重载 + 写入时主动失效 |
 | dsh 0.2.1-rc.3 上插件整体不加载 / 表改写失效 | 渲染器惰性解析（`dsh-tool-executor-ptc` → `dsh-tools` → `{}`）；`assembly.tools` 不存在时只改 `tools:sdk` 与 contexts，绝不读/写表 |
 | dsh 0.2.2-alpha.2 / 0.2.2-rc.1 / 0.2.2-rc.3 / 0.2.2-rc.5 上原生工具声明不再经过本插件 | 原生 schema 由宿主的 `ToolExecutor.describe()` 产出，瀑布只交出 `sections`/`contexts`/`variables`；插件把 `context.toolSet` 传进 `schemas()`/`get()` 保证不披露未准入工具，并只重写 `tools:sdk` 与目录 |
@@ -192,5 +193,5 @@ preload 开启 → 记警告并保持不激活（不 fail-loud，因配置可由
 - v0.1.15–v0.1.17：严格 PTC 支持（PR #14：从 `tools:sdk` 段读取被折叠作用域的目录；解析带引号的成员名并在每轮装配时合并晚注册绑定；经 `ctx.effect` 在插件卸载时解除已安装的限制）
 - v0.1.18：适配 dsh 0.3.0-rc.3（清单：`@deepseek-ai/dsh-*` 0.3.0-rc.3、cordis ~4.2.0、schemastery ~3.20.0，peer 保留旧范围并追加 `^0.3.0-rc.3`，`engines.dsh` 与 optional peer `@deepseek-ai/dsh-tool-registry-ptc` 同步追加；rc.2 → rc.3 与插件接缝相关的非注释源码改动只有 `tool-registry-native` 新增可选 `allow` 过滤（默认行为不变），其余为 cua/app-cast、preset `chat.patch.yml`、user-questions 超时、ui-approval/ui-user-questions、liveshare 与 extensions 目录等无关改动，tools / session / system-prompt / PTC / skill 源码零语义改动；新增 upgrade guide 为 `chat-tools`、`computer-use-skill`、`cua-default-enabled`；宿主 cordis 4.2.1 / schemastery 3.20.1 仍在 peer 的 `~4.2.0` / `~3.20.0` 范围内。代码：严格 PTC 首轮回归修复——PTC 根返回的 `run_code` 传输入口不再进入目录快照、SDK 合并或 `tools.restrict()`（后者拒绝保留的 PTC 程序入口），新增真实根的 first-turn 回归测试；同样需删锁文件与 `node_modules` 后重装）
 - v0.1.19：适配 dsh 0.3.0-rc.4（清单：`@deepseek-ai/dsh-*` 0.3.0-rc.4、cordis ~4.2.0、schemastery ~3.20.0，peer 保留旧范围并追加 `^0.3.0-rc.4`，`engines.dsh` 与 optional peer `@deepseek-ai/dsh-tool-registry-ptc` 同步追加；rc.3 → rc.4 仅 2 个提交：release 版本号与 `fix(bash)` 的运行时描述回移，非清单源码改动仅 `packages/shell/tool-bash/src/index.ts` 与 `packages/client/ui-tool/src/client/tool/models/terminal-card-model.ts`，无新增 upgrade guide，与本插件接缝无关；宿主 cordis 4.2.1 / schemastery 3.20.1 仍在 peer 的 `~4.2.0` / `~3.20.0` 范围内；同样需删锁文件与 `node_modules` 后重装）
-- v0.1.20：搜索只填空 warm 位（`warmTools` 新增 `fill` 模式），不淘汰已有 warm 工具；`tool_describe`/`tool_call`/preload 仍走 LRU。对应 issue #12 反馈（整页命中入集把刚用过的工具挤掉）
+- v0.1.20：搜索只填空 warm 位（`warmTools` 新增 `fill` 模式），不淘汰已有 warm 工具；`tool_describe`/`tool_call`/preload 仍走 LRU。对应 issue #12 反馈（整页命中入集把刚用过的工具挤掉）；并修复 issue #15：同一 Agent 的 `tools/change`/装配/warm 更新串行化，刷新目录快照改为合并 scoped 视图、已知行与未加限制清单（限制保持安装、不再先清空），延迟 `tool_call` 的解除按嵌套深度计数并在目录变化后重装限制
 - v0.2.0：`tools/change` 目录缓存、更多 rerank 端点兼容、web UI 状态显示

@@ -129,6 +129,28 @@ export class ToolSearchEngine {
    */
   private quiet = 0
   private warmSeq = 0
+  /** Agents this engine currently mounts; a disposed agent receives no updates. */
+  private readonly live = new Set<Agent>()
+  /**
+   * Tail of each agent's serialized lane. Remounts, assemblies and warm-set
+   * updates for one agent run one after another so a snapshot is never taken
+   * from a half-applied restriction.
+   */
+  private readonly lanes = new Map<Agent, Promise<void>>()
+  /**
+   * Agents inside a deferred dispatch. Their restriction stays lifted until the
+   * dispatch settles: re-installing it mid-call would hide the dispatched tool
+   * from the execution pipeline's per-step resolution.
+   */
+  private readonly exposed = new Map<Agent, number>()
+  /** Agents whose catalog changed while a deferred dispatch kept them exposed. */
+  private readonly exposedDirty = new Set<Agent>()
+  /** Single-flight marker of the active refresh pass, joined by concurrent refreshes. */
+  private refreshRun: { readonly promise: Promise<void> } | undefined
+  /** Set when a refresh arrives while the active pass is running. */
+  private refreshQueued = false
+  /** Set by `dispose()`; queued work stops touching agent scopes. */
+  private disposed = false
 
   constructor(
     private readonly ctx: Context,
@@ -142,6 +164,8 @@ export class ToolSearchEngine {
    * @param agent - the agent whose scope carries the restriction.
    */
   async mountAgent(agent: Agent): Promise<void> {
+    if (this.disposed) return
+    this.live.add(agent)
     await this.remount(agent)
   }
 
@@ -150,15 +174,62 @@ export class ToolSearchEngine {
    * @param agent - the disposed agent.
    */
   unmountAgent(agent: Agent): void {
+    this.live.delete(agent)
+    this.exposed.delete(agent)
+    this.exposedDirty.delete(agent)
     this.clearRestriction(agent)
     this.mountedRows.delete(agent)
     this.ptcAgents.delete(agent)
   }
 
-  /** Re-read every mounted agent's catalog and reinstall its restriction. */
-  async refreshAgents(): Promise<void> {
-    if (this.quiet > 0) return
-    for (const agent of [...this.mountedRows.keys()]) await this.remount(agent)
+  /**
+   * Re-read every mounted agent's catalog and reinstall its restriction. A
+   * refresh that arrives while a pass is running joins that pass and requests
+   * one more sweep, so bursts of `tools/change` never start overlapping
+   * remounts.
+   * @returns the pass that covered this request.
+   */
+  refreshAgents(): Promise<void> {
+    if (this.quiet > 0 || this.disposed) return Promise.resolve()
+    if (this.refreshRun !== undefined) {
+      this.refreshQueued = true
+      return this.refreshRun.promise
+    }
+    let resolve!: () => void
+    let reject!: (reason: unknown) => void
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    this.refreshRun = { promise }
+    void this.refreshPass(this.refreshRun).then(resolve, reject)
+    return promise
+  }
+
+  private async refreshPass(run: { readonly promise: Promise<void> }): Promise<void> {
+    let failed = false
+    let failure: unknown
+    try {
+      do {
+        this.refreshQueued = false
+        const agents = [...this.mountedRows.keys()].filter(agent => this.live.has(agent))
+        for (const agent of agents) {
+          if (this.exposed.has(agent)) this.exposedDirty.add(agent)
+        }
+        const results = await Promise.allSettled(agents.map(agent => this.remount(agent)))
+        for (const result of results) {
+          if (result.status === 'rejected' && !failed) {
+            failed = true
+            failure = result.reason
+          }
+        }
+      } while (this.refreshQueued && !this.disposed)
+    } finally {
+      // Clear before settling so a refresh arriving in the settlement microtask
+      // starts a new pass instead of joining this finished one.
+      if (this.refreshRun === run) this.refreshRun = undefined
+    }
+    if (failed) throw failure
   }
 
   /**
@@ -175,6 +246,13 @@ export class ToolSearchEngine {
    * @returns the transformed assembly.
    */
   async assemble(assembly: AssemblySurface, scope: object | undefined): Promise<AssemblySurface> {
+    const agent = agentOf(scope)
+    if (agent === undefined) return this.assembleNow(assembly, undefined)
+    return this.serialize(agent, () => this.assembleNow(assembly, agent))
+  }
+
+  private async assembleNow(assembly: AssemblySurface, agent: Agent | undefined): Promise<AssemblySurface> {
+    if (this.disposed) return assembly
     // A strict `ptc` scope owns its tool table: `dsh-tools` collapses it to the
     // `run_code` transport and moves every declaration into `tools:sdk`.
     // Replacing the table would delete `run_code` from the prompt, so that path
@@ -184,27 +262,30 @@ export class ToolSearchEngine {
     // appends the declarations afterwards, so a table rewrite never reaches the
     // prompt. Restricting the agent's scope is the path that does.
     const ownsTable = Array.isArray(assembly.tools)
-    const agent = agentOf(scope)
     // A strict `ptc` scope carries its catalog in the SDK section: its root
     // answers `ctx.tools` with the transport alone, so the section is the only
     // place the declared program bindings can be read.
-    const ptcScope = ptc && agent !== undefined
+    const ptcScope = ptc ? agent : undefined
+    if (ptcScope !== undefined) this.live.add(ptcScope)
     // A scope the plugin did not mount keeps the surface the host built for it:
     // no restriction is installed there, so a manifest would list tools the
     // model can already call directly.
     const mounted = agent !== undefined && (this.mounts.has(agent) || this.mountedRows.has(agent))
-    if (!ownsTable && !mounted && !ptcScope) return assembly
+    if (!ownsTable && !mounted && ptcScope === undefined) return assembly
+    const tracked = agent !== undefined && (mounted || ptcScope !== undefined)
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
+    if (this.disposed || (tracked && (agent === undefined || !this.live.has(agent)))) return assembly
     const groups = runtime.config.groups ?? []
-    if (ptcScope) this.syncPtcCatalog(agent, assembly, groups)
+    if (ptcScope !== undefined) this.syncPtcCatalog(ptcScope, assembly, groups)
     const entries = this.catalogFor(agent, groups)
     const transport = transportNamesIn(assembly)
     const decision = await this.decide(agent, entries, runtime.config, transport, ptc ? PTC_MANIFEST_HEADER : undefined)
+    if (this.disposed || (tracked && (agent === undefined || !this.live.has(agent)))) return assembly
     if (decision === undefined) {
       this.clearRestriction(agent)
       return assembly
     }
-    this.installRestriction(agent, entries, decision.allowed, ptcScope)
+    this.installRestriction(agent, entries, decision.allowed, ptcScope !== undefined)
     if (ptc) {
       // The declarations are the host's own text: dropping the deferred member
       // blocks keeps every eager declaration byte-identical, which a re-render
@@ -304,13 +385,40 @@ export class ToolSearchEngine {
    * @returns whatever `run` returns.
    */
   async withDeferredVisible<T>(agent: Agent | undefined, run: () => Promise<T>): Promise<T> {
-    const mount = agent === undefined ? undefined : this.mounts.get(agent)
-    if (agent === undefined || mount === undefined) return run()
+    if (agent === undefined || this.disposed || !this.live.has(agent)) return run()
+    const mount = this.mounts.get(agent)
+    if (mount === undefined) return run()
+    const depth = (this.exposed.get(agent) ?? 0) + 1
+    this.exposed.set(agent, depth)
     this.clearRestriction(agent)
     try {
       return await run()
     } finally {
-      this.restoreRestriction(agent, mount.deny)
+      if (depth <= 1) {
+        this.exposed.delete(agent)
+        const dirty = this.exposedDirty.delete(agent)
+        // A remount or assembly that ran during the dispatch skipped installing
+        // its restriction while the agent was exposed. Restore the lifted one,
+        // then re-read the directory if it changed meanwhile so a tool that
+        // arrived during the dispatch is not left outside the deny set.
+        if (!this.disposed && this.live.has(agent)) {
+          if (dirty) {
+            let refreshed = true
+            try {
+              await this.refreshAgents()
+            } catch {
+              refreshed = false
+            }
+            if (!refreshed && !this.disposed && this.live.has(agent) && !this.mounts.has(agent)) {
+              this.restoreRestriction(agent, mount.deny)
+            }
+          } else if (!this.mounts.has(agent)) {
+            this.restoreRestriction(agent, mount.deny)
+          }
+        }
+      } else {
+        this.exposed.set(agent, depth - 1)
+      }
     }
   }
 
@@ -321,10 +429,17 @@ export class ToolSearchEngine {
    */
   async syncWarm(agent: Agent | undefined): Promise<void> {
     if (agent === undefined) return
+    await this.serialize(agent, () => this.syncWarmNow(agent))
+  }
+
+  private async syncWarmNow(agent: Agent): Promise<void> {
+    if (this.disposed || !this.live.has(agent)) return
     const rows = this.mountedRows.get(agent)
     if (rows === undefined) return
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
+    if (this.disposed || !this.live.has(agent)) return
     const decision = await this.decide(agent, rows, runtime.config)
+    if (this.disposed || !this.live.has(agent)) return
     if (decision === undefined) {
       this.clearRestriction(agent)
       return
@@ -449,12 +564,70 @@ export class ToolSearchEngine {
    * alone; that entry is the model's direct-call surface, not a deferred tool
    * the bridge may list or a restriction may name (`tools.restrict()` rejects
    * the reserved name).
+   *
+   * An installed restriction narrows every scoped read, so a remount that runs
+   * while the prior restriction is still installed reads only the visible
+   * subset. Known rows are therefore refreshed from the scoped read, falling
+   * back to the unscoped listing (which restrictions and per-agent availability
+   * do not filter), and new scoped rows are appended. A row absent from both
+   * listings was unregistered or withdrawn from this agent and is dropped.
    * @param agent - the scope to read, or undefined for the global view.
    * @param groups - configured groups used to annotate each row.
+   * @param known - rows already captured for this agent, if any.
    * @returns catalog rows in registry order, without the PTC transport entry.
    */
-  private catalogSnapshot(agent: Agent | undefined, groups: readonly ToolGroupSpec[]): CatalogEntry[] {
-    return snapshotCatalog(this.ctx.tools.getAll(agent), groups).filter(row => row.name !== PTC_TRANSPORT_TOOL)
+  private catalogSnapshot(
+    agent: Agent | undefined,
+    groups: readonly ToolGroupSpec[],
+    known?: readonly CatalogEntry[],
+  ): CatalogEntry[] {
+    const scoped = snapshotCatalog(this.ctx.tools.getAll(agent), groups).filter(row => row.name !== PTC_TRANSPORT_TOOL)
+    if (known === undefined || known.length === 0) return scoped
+    const visible = new Map(scoped.map(row => [row.name, row]))
+    const globalRows = new Map(
+      snapshotCatalog(this.ctx.tools.getAll(), groups)
+        .filter(row => row.name !== PTC_TRANSPORT_TOOL)
+        .map(row => [row.name, row]),
+    )
+    const merged: CatalogEntry[] = []
+    const seen = new Set<string>()
+    for (const row of known) {
+      if (seen.has(row.name)) continue
+      // A tool held back by the AgentToolRegistry's per-agent availability
+      // still appears in the unscoped listing (which cannot tell agents apart);
+      // keeping it means the catalog can outlive a withdrawal until the next
+      // registry read, which is preferable to losing a restricted row.
+      const fresh = visible.get(row.name) ?? globalRows.get(row.name)
+      if (fresh === undefined) continue
+      seen.add(row.name)
+      merged.push(fresh)
+    }
+    for (const row of scoped) {
+      if (seen.has(row.name)) continue
+      seen.add(row.name)
+      merged.push(row)
+    }
+    return merged
+  }
+
+  /**
+   * Run one task behind every earlier task for the same agent. Restriction
+   * snapshots and installs are synchronous reads around awaited config and
+   * matcher work; overlapping lanes would each snapshot the other's narrowed
+   * view. Unrelated agents keep running independently.
+   * @param agent - the agent whose lane the task joins.
+   * @param task - the operation to run once the lane reaches its turn.
+   * @returns whatever `task` returns.
+   */
+  private serialize<T>(agent: Agent, task: () => Promise<T>): Promise<T> {
+    const previous = this.lanes.get(agent) ?? Promise.resolve()
+    const run = previous.then(task)
+    const tail = run.then(() => undefined, () => undefined)
+    this.lanes.set(agent, tail)
+    void tail.then(() => {
+      if (this.lanes.get(agent) === tail) this.lanes.delete(agent)
+    })
+    return run
   }
 
   /**
@@ -462,17 +635,28 @@ export class ToolSearchEngine {
    * restriction is lifted first so the read sees the unrestricted registry.
    * @param agent - the agent to remount.
    */
-  private async remount(agent: Agent): Promise<void> {
-    this.clearRestriction(agent)
+  private remount(agent: Agent): Promise<void> {
+    return this.serialize(agent, () => this.remountNow(agent))
+  }
+
+  private async remountNow(agent: Agent): Promise<void> {
+    if (this.disposed || !this.live.has(agent)) return
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
+    if (this.disposed || !this.live.has(agent)) return
     const groups = runtime.config.groups ?? []
     // A strict `ptc` agent keeps the catalog captured from its SDK section: the
     // root never reports the bindings, so re-reading would erase the catalog and
     // drop the restriction with it.
-    if (!this.ptcAgents.has(agent)) this.mountedRows.set(agent, this.catalogSnapshot(agent, groups))
+    if (!this.ptcAgents.has(agent)) {
+      this.mountedRows.set(agent, this.catalogSnapshot(agent, groups, this.mountedRows.get(agent)))
+    }
     const rows = this.mountedRows.get(agent) ?? []
     const decision = await this.decide(agent, rows, runtime.config)
-    if (decision === undefined) return
+    if (this.disposed || !this.live.has(agent)) return
+    if (decision === undefined) {
+      this.clearRestriction(agent)
+      return
+    }
     this.installRestriction(agent, rows, decision.allowed, this.ptcAgents.has(agent))
   }
 
@@ -532,7 +716,13 @@ export class ToolSearchEngine {
     allowed: ReadonlySet<string>,
     ptc = false,
   ): void {
-    if (agent === undefined || !this.mountedRows.has(agent)) return
+    if (
+      agent === undefined
+      || this.disposed
+      || !this.live.has(agent)
+      || this.exposed.has(agent)
+      || !this.mountedRows.has(agent)
+    ) return
     const global = new Set(this.ctx.tools.getAll().map(tool => tool.name))
     // A strict `ptc` root reports only the transport, so its bindings never
     // reach the global listing; every name in that catalog is a registration.
@@ -554,9 +744,13 @@ export class ToolSearchEngine {
    * the next plugin load would read an already-slimmed catalog).
    */
   dispose(): void {
+    this.disposed = true
     for (const agent of [...this.mounts.keys()]) this.clearRestriction(agent)
     this.mountedRows.clear()
     this.ptcAgents.clear()
+    this.exposed.clear()
+    this.exposedDirty.clear()
+    this.live.clear()
     this.warm.clear()
     this.preloadedSessions.clear()
   }
