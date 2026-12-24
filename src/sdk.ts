@@ -28,8 +28,11 @@ export type SdkSchema = ToolSchema & { readonly output: unknown }
 /** The canonical output schema the generators render for one declared tool. */
 export type SdkOutput = SdkSchema['output']
 
+/** The syntax a resolved PTC generator was rendering instructions for. */
+export type SdkProgramFormat = 'function-body' | 'repl'
+
 /** One PTC code generator: the TypeScript or the Python `tools:sdk` renderer. */
-export type SdkRenderer = (schemas: readonly SdkSchema[]) => string
+export type SdkRenderer = (schemas: readonly SdkSchema[], programFormat?: SdkProgramFormat) => string
 
 /** The part of a harness package that renders `tools:sdk` text. */
 export type SdkRenderers = {
@@ -53,6 +56,9 @@ const SDK_RENDERER_PACKAGES = [
 ] as const
 
 let resolved: Promise<SdkRenderers> | undefined
+
+/** The heading prefix of one Markdown-style SDK declaration (dsh 0.4+). */
+const MARKDOWN_SDK_MARKER = 'Available `run_code` tool `'
 
 /**
  * Resolve the PTC generators at run time. A harness carrying neither package
@@ -87,6 +93,28 @@ export function loadSdkRenderers(): Promise<SdkRenderers> {
 export function rendererFor(text: string, renderers: SdkRenderers): SdkRenderer | undefined {
   if (text.includes('interface ToolArgsMap')) return renderers.renderToolsSdk
   if (text.includes('TypedDict')) return renderers.renderToolsSdkPy
+  if (text.includes(MARKDOWN_SDK_MARKER)) return renderers.renderToolsSdk
+  return undefined
+}
+
+/** One `Available ...` declaration block in the Markdown-style `tools:sdk` section. */
+const MARKDOWN_BLOCK = /^Available `run_code` tool `((?:\\`|[^`])+)`:\n[\s\S]*?\n```(?=\n|$)/gm
+
+/** Restore the backtick escaping the Markdown heading applies to a tool name. */
+function unescapeName(raw: string): string {
+  return raw.replaceAll('\\`', '`')
+}
+
+/**
+ * The program syntax an existing Markdown-style section was rendered for.
+ * Only `function-body` changes the fixed instructions; every other syntax gets
+ * the neutral "program to execute" wording.
+ * @param text - the resolved `tools:sdk` text.
+ * @returns `function-body`, `repl` for the other syntaxes, or undefined.
+ */
+function programFormatOf(text: string): SdkProgramFormat | undefined {
+  if (text.includes('the body of an async TypeScript function')) return 'function-body'
+  if (text.includes('the program to execute')) return 'repl'
   return undefined
 }
 
@@ -127,7 +155,7 @@ export async function applySdkSection<T extends PromptPresentation>(
   if (section === undefined) return assembly
   const renderer = rendererFor(section.text, renderers ?? await loadSdkRenderers())
   if (renderer === undefined) return assembly
-  const text = renderer(schemas)
+  const text = renderer(schemas, programFormatOf(section.text))
   return {
     ...assembly,
     sections: assembly.sections.map(entry => (entry.name === SDK_SECTION ? { ...entry, text } : entry)),
@@ -235,6 +263,7 @@ function sdkDescription(doc: readonly string[]): string {
  *   recognizable `ToolArgsMap`.
  */
 export function parseSdkDeclarations(text: string): SdkDeclaration[] {
+  if (text.includes(MARKDOWN_SDK_MARKER)) return parseMarkdownDeclarations(text)
   const lines = text.split('\n')
   const range = interfaceRange(lines, 'ToolArgsMap')
   if (range === undefined) return []
@@ -243,6 +272,43 @@ export function parseSdkDeclarations(text: string): SdkDeclaration[] {
     description: sdkDescription(member.doc),
     declaration: member.lines.join('\n'),
   }))
+}
+
+/**
+ * The prose a Markdown-style declaration prints between its heading and its
+ * signature block.
+ * @param block - one complete declaration block.
+ * @returns the collapsed description, or `''` when the block has none.
+ */
+function markdownDescription(block: string): string {
+  const lines = block.split('\n').slice(1)
+  const fence = lines.findIndex(line => line.trimStart().startsWith('```'))
+  const prose = (fence === -1 ? lines : lines.slice(0, fence))
+    .map(line => line.trim())
+    .filter(line => line !== '')
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return prose.replace(/^\\(?=[#`])/, '')
+}
+
+/**
+ * Parse the Markdown-style declarations rendered by dsh 0.4's TypeScript SDK
+ * generator. Each block is self-contained, so the declaration keeps its heading,
+ * description, and signature exactly as the host printed them.
+ * @param text - the resolved `tools:sdk` section text.
+ * @returns declarations in section order.
+ */
+function parseMarkdownDeclarations(text: string): SdkDeclaration[] {
+  const declarations: SdkDeclaration[] = []
+  for (const match of text.matchAll(MARKDOWN_BLOCK)) {
+    declarations.push({
+      name: unescapeName(match[1] ?? ''),
+      description: markdownDescription(match[0]),
+      declaration: match[0],
+    })
+  }
+  return declarations
 }
 
 /**
@@ -272,6 +338,29 @@ function filterInterface(text: string, name: string, keep: ReadonlySet<string>):
  * @returns the filtered section text (the input when nothing was filtered).
  */
 export function filterSdkDeclarations(text: string, keep: ReadonlySet<string>): string {
+  if (text.includes(MARKDOWN_SDK_MARKER)) return filterMarkdownDeclarations(text, keep)
   // The output map mirrors the argument map by name; both must drop a member.
   return filterInterface(filterInterface(text, 'ToolOutputMap', keep), 'ToolArgsMap', keep)
+}
+
+/**
+ * Drop the complete declaration blocks the Markdown-style generator printed
+ * for deferred tools, leaving the preamble and every kept block byte-identical.
+ * @param text - the resolved `tools:sdk` section text.
+ * @param keep - tool names that stay declared.
+ * @returns the filtered section text (the input when nothing was filtered).
+ */
+function filterMarkdownDeclarations(text: string, keep: ReadonlySet<string>): string {
+  const blocks = [...text.matchAll(MARKDOWN_BLOCK)].map(match => ({
+    name: unescapeName(match[1] ?? ''),
+    start: match.index ?? 0,
+    end: (match.index ?? 0) + match[0].length,
+    text: match[0],
+  }))
+  if (blocks.length === 0 || blocks.every(block => keep.has(block.name))) return text
+  const prefix = text.slice(0, blocks[0]!.start)
+  const suffix = text.slice(blocks[blocks.length - 1]!.end)
+  const kept = blocks.filter(block => keep.has(block.name)).map(block => block.text)
+  if (kept.length === 0) return prefix.replace(/\s+$/, '') + suffix
+  return prefix + kept.join('\n\n') + suffix
 }

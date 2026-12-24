@@ -104,6 +104,7 @@ describe('install-time compatibility declaration', () => {
 
   it('accepts the harness lines the plugin supports', () => {
     const range = manifest.engines?.dsh ?? ''
+    expect(satisfiesCarets('0.4.0-alpha.1', range)).toBe(true)
     expect(satisfiesCarets('0.3.0-rc.4', range)).toBe(true)
     expect(satisfiesCarets('0.3.0-rc.3', range)).toBe(true)
     expect(satisfiesCarets('0.3.0-rc.2', range)).toBe(true)
@@ -116,7 +117,7 @@ describe('install-time compatibility declaration', () => {
     const range = manifest.engines?.dsh ?? ''
     expect(satisfiesCarets('0.2.1-rc.2', range)).toBe(false)
     expect(satisfiesCarets('0.2.0', range)).toBe(false)
-    expect(satisfiesCarets('0.4.0-rc.1', range)).toBe(false)
+    expect(satisfiesCarets('0.5.0-rc.1', range)).toBe(false)
   })
 
   it('keeps the renamed PTC package out of the 0.3 claim', () => {
