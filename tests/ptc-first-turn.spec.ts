@@ -235,10 +235,10 @@ describe('strict PTC first turn', () => {
       // the SDK section and the manifest, never as a restriction target.
       expect(assembly.tools.map(tool => tool.name)).toEqual([RUN_CODE_NAME])
       const sdk1 = host.sdk(assembly)
-      expect(sdk1).toMatch(/^\s*tool_search:/m)
-      expect(sdk1).not.toMatch(/^\s*run_code:/m)
-      expect(sdk1).not.toMatch(/^\s*echo_alpha:/m)
-      expect(sdk1).not.toMatch(/^\s*echo_beta:/m)
+      expect(sdk1).toMatch(/^\s*tools\.tool_search:/m)
+      expect(sdk1).not.toMatch(/^\s*tools\.run_code:/m)
+      expect(sdk1).not.toMatch(/^\s*tools\.echo_alpha:/m)
+      expect(sdk1).not.toMatch(/^\s*tools\.echo_beta:/m)
       const manifest = host.manifest(assembly) ?? ''
       expect(manifest).toContain('echo_alpha')
       expect(manifest).toContain('echo_beta')
@@ -261,8 +261,8 @@ describe('strict PTC first turn', () => {
     try {
       const step1 = ToolStep.capture(host.scope.ctx.tools, host.agent)
       const assembly1 = await host.ctx.systemPrompt.assemble({ scope: host.agent, toolStep: step1 })
-      expect(host.sdk(assembly1)).not.toMatch(/^\s*echo_alpha:/m)
-      expect(host.sdk(assembly1)).not.toMatch(/^\s*echo_beta:/m)
+      expect(host.sdk(assembly1)).not.toMatch(/^\s*tools\.echo_alpha:/m)
+      expect(host.sdk(assembly1)).not.toMatch(/^\s*tools\.echo_beta:/m)
       expect(host.manifest(assembly1) ?? '').toContain('echo_alpha')
       expect(host.manifest(assembly1) ?? '').toContain('echo_beta')
 
@@ -292,8 +292,8 @@ describe('strict PTC first turn', () => {
       const step2 = ToolStep.capture(host.scope.ctx.tools, host.agent)
       const assembly2 = await host.ctx.systemPrompt.assemble({ scope: host.agent, toolStep: step2 })
       const sdk2 = host.sdk(assembly2)
-      expect(sdk2).toMatch(/^\s*echo_alpha:/m)
-      expect(sdk2).not.toMatch(/^\s*echo_beta:/m)
+      expect(sdk2).toMatch(/^\s*tools\.echo_alpha:/m)
+      expect(sdk2).not.toMatch(/^\s*tools\.echo_beta:/m)
       expect(host.manifest(assembly2) ?? '').toContain('echo_beta')
       expect(host.manifest(assembly2) ?? '').not.toContain('echo_alpha')
       expect(assembly2.tools.map(tool => tool.name)).toEqual([RUN_CODE_NAME])

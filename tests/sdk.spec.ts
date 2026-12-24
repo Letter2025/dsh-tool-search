@@ -83,7 +83,8 @@ describe('applySdkSection', () => {
   it('renders with the generator the installed harness exports', async () => {
     const result = await applySdkSection(assembly([{ name: SDK_SECTION, text: TS_TEXT }]), sdkSchemas([SEARCH], () => ({ type: 'string' })))
     const text = result.sections[0]?.text ?? ''
-    expect(text).toContain('interface ToolArgsMap')
+    expect(text).toContain('Available `run_code` tool `tool_search`')
+    expect(text).toContain('tools.tool_search:')
     expect(text).toContain('tool_search')
     expect(text).not.toContain('echo_test')
   })
@@ -215,5 +216,66 @@ describe('filterSdkDeclarations', () => {
 
   it('returns a section without a generated interface unchanged', () => {
     expect(filterSdkDeclarations('## Generated declarations', new Set())).toBe('## Generated declarations')
+  })
+})
+
+/** One Markdown-style declaration as the dsh 0.4 TypeScript generator prints it. */
+const MARKDOWN_TEXT = [
+  '## Writing code for run_code',
+  '',
+  'Program-only SDK bindings:',
+  '',
+  '```ts',
+  'type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }',
+  '```',
+  '',
+  'Available `run_code` tool `tool_search`:',
+  '',
+  'search the catalog',
+  '```ts',
+  'tools.tool_search: (args: Record<string, JsonValue>) => Promise<string>',
+  '```',
+  '',
+  'Available `run_code` tool `read_mcp_resource`:',
+  '',
+  'Read an MCP resource.',
+  '```ts',
+  'tools.read_mcp_resource: (args: {',
+  '  server: string;',
+  '}) => Promise<{',
+  '  text: string;',
+  '}>',
+  '```',
+].join('\n')
+
+describe('Markdown-style SDK declarations', () => {
+  const declarations = parseSdkDeclarations(MARKDOWN_TEXT)
+
+  it('reads every declaration block the generator printed', () => {
+    expect(declarations.map(declaration => declaration.name)).toEqual(['tool_search', 'read_mcp_resource'])
+  })
+
+  it('keeps each description and complete block', () => {
+    expect(declarations[0]?.description).toBe('search the catalog')
+    expect(declarations[1]?.description).toBe('Read an MCP resource.')
+    expect(declarations[1]?.declaration).toContain('tools.read_mcp_resource: (args: {')
+    expect(declarations[1]?.declaration).toContain('```')
+  })
+
+  it('drops a deferred tool block and keeps the preamble and kept block byte-identical', () => {
+    const filtered = filterSdkDeclarations(MARKDOWN_TEXT, new Set(['tool_search']))
+    expect(filtered).not.toContain('read_mcp_resource')
+    expect(filtered).toContain(declarations[0]!.declaration)
+    expect(filtered.startsWith('## Writing code for run_code')).toBe(true)
+    expect(parseSdkDeclarations(filtered).map(declaration => declaration.name)).toEqual(['tool_search'])
+  })
+
+  it('returns the section unchanged when every declaration is kept', () => {
+    expect(filterSdkDeclarations(MARKDOWN_TEXT, new Set(['tool_search', 'read_mcp_resource']))).toBe(MARKDOWN_TEXT)
+  })
+
+  it('is idempotent', () => {
+    const once = filterSdkDeclarations(MARKDOWN_TEXT, new Set(['tool_search']))
+    expect(filterSdkDeclarations(once, new Set(['tool_search']))).toBe(once)
   })
 })
