@@ -101,4 +101,19 @@ describe('applyDisclosure', () => {
     expect(out.tools.map(tool => tool.name)).toEqual(['tool_search'])
     expect(out.contexts).toEqual([{ name: MANIFEST_CONTEXT, text: `${MANIFEST_HEADER}\n\n## git\n- git_status` }])
   })
+
+  it('replaces a stale manifest context instead of duplicating it', () => {
+    const stale = {
+      ...assembly,
+      contexts: [
+        { name: 'other', text: 'keep' },
+        { name: MANIFEST_CONTEXT, text: 'stale manifest' },
+      ],
+    }
+    const out = applyDisclosure(stale, { tier: 1, tools: [], manifest: 'fresh manifest' })
+    expect(out.contexts).toEqual([
+      { name: 'other', text: 'keep' },
+      { name: MANIFEST_CONTEXT, text: 'fresh manifest' },
+    ])
+  })
 })

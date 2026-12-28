@@ -9,7 +9,7 @@ import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { apply } from '../src/index.ts'
@@ -67,6 +67,32 @@ const echoTool = defineTool({
   output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
   async execute(args: unknown) {
     return (args as { text?: string }).text ?? ''
+  },
+})
+
+const richTool = defineTool({
+  name: 'rich_tool',
+  description: 'returns content, metadata, a deferred context, and a conclusion',
+  parameters: {},
+  output: {
+    schema: { type: 'string' },
+    render: (_a, v) => [{ type: 'text', text: `rendered:${String(v)}` }],
+    presentationMeta: (_a, v) => ({ badge: String(v) }),
+  },
+  async execute(_args: unknown, exec) {
+    exec.deferContext(createUserMessage({ content: [{ type: 'text', text: 'deferred note' }], source: { kind: 'user' } }))
+    exec.concludeTurn()
+    return 'rich'
+  },
+})
+
+const failingTool = defineTool({
+  name: 'explode_test',
+  description: 'always throws',
+  parameters: {},
+  output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+  async execute() {
+    throw new Error('inner boom')
   },
 })
 
@@ -394,8 +420,54 @@ describe('tool_call bridge', () => {
       signal: callSignal(),
     })
     expect(result.isError).toBe(false)
-    expect(JSON.parse(result.value as string)).toEqual({ ok: true, value: 'hi' })
+    expect(JSON.parse(result.value as string)).toMatchObject({
+      ok: true,
+      value: 'hi',
+      content: [{ type: 'text', text: 'hi' }],
+      meta: null,
+    })
     expect(seen).toContain('echo_test')
+  })
+
+  it("preserves the nested result's content, metadata, deferred contexts, and conclusion", async () => {
+    const { ctx } = await harness()
+    ctx.tools.register(richTool)
+    const result = await executeOne(ctx, {
+      callId: ToolCallId('c-rich'),
+      name: 'tool_call',
+      arguments: { name: 'rich_tool', arguments: {} },
+      signal: callSignal(),
+    })
+    expect(result.isError).toBe(false)
+    if (result.isError) return
+    const parsed = JSON.parse(result.value as string) as Record<string, unknown>
+    expect(parsed).toMatchObject({
+      ok: true,
+      value: 'rich',
+      content: [{ type: 'text', text: 'rendered:rich' }],
+      meta: { badge: 'rich' },
+    })
+    // The wrapper's own result mirrors the nested tool instead of hiding it.
+    expect(result.content).toEqual([{ type: 'text', text: 'rendered:rich' }])
+    expect(result.meta).toEqual({ badge: 'rich' })
+    expect(result.additionalContexts).toHaveLength(1)
+    expect(result.additionalContexts?.[0]?.content).toEqual([{ type: 'text', text: 'deferred note' }])
+    expect(result.concludesTurn).toBe(true)
+  })
+
+  it('propagates a nested failure as the bridge failure', async () => {
+    const { ctx } = await harness()
+    ctx.tools.register(failingTool)
+    const result = await executeOne(ctx, {
+      callId: ToolCallId('c-fail'),
+      name: 'tool_call',
+      arguments: { name: 'explode_test', arguments: {} },
+      signal: callSignal(),
+    })
+    expect(result.isError).toBe(true)
+    if (!result.isError) return
+    expect(result.error.message).toContain('inner boom')
+    expect(result.content.map(block => 'text' in block ? block.text : '').join('')).toContain('inner boom')
   })
 
   it('rejects calls to bridge tools themselves', async () => {
@@ -406,7 +478,8 @@ describe('tool_call bridge', () => {
       arguments: { name: 'tool_search', arguments: {} },
       signal: callSignal(),
     })
-    expect(JSON.parse(result.value as string)).toMatchObject({ ok: false })
+    expect(result.isError).toBe(true)
+    if (result.isError) expect(result.error.message).toContain('not callable')
   })
 
   it('rejects unknown tool names', async () => {
@@ -417,7 +490,8 @@ describe('tool_call bridge', () => {
       arguments: { name: 'no_such_tool' },
       signal: callSignal(),
     })
-    expect(JSON.parse(result.value as string)).toMatchObject({ ok: false, error: expect.stringContaining('no_such_tool') })
+    expect(result.isError).toBe(true)
+    if (result.isError) expect(result.error.message).toContain('no_such_tool')
   })
 })
 
@@ -664,6 +738,30 @@ describe('agent-level tool restrictions', () => {
     ctx.tools.register(filler(20))
     await engine.refreshAgents()
     expect(log.denies.at(-1)).toContain('filler_20')
+  })
+
+  it('drops a row hidden by an upstream restriction instead of resurrecting it', async () => {
+    const { ctx, engine } = await harness(baseConfig({ enabled: 'on' }))
+    registerCatalog(ctx)
+    const { agent } = mountableAgent()
+    engine.warmTools(agent, ['filler_03'])
+    await engine.mountAgent(agent)
+    expect(engine.knowsTool('filler_03', agent)).toBe(true)
+    const original = ctx.tools.getAll.bind(ctx.tools)
+    const spy = vi.spyOn(ctx.tools, 'getAll').mockImplementation((scope) => {
+      const all = original(scope)
+      return scope === agent ? all.filter(tool => tool.name !== 'filler_03') : all
+    })
+    try {
+      await engine.refreshAgents()
+      expect(engine.knowsTool('filler_03', agent)).toBe(false)
+      // A row hidden only by this engine's own denial remains bridge-reachable.
+      expect(engine.knowsTool('filler_01', agent)).toBe(true)
+    } finally {
+      spy.mockRestore()
+    }
+    await engine.refreshAgents()
+    expect(engine.knowsTool('filler_03', agent)).toBe(true)
   })
 
   it('forgets a disposed agent', async () => {

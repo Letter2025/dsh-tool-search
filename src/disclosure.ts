@@ -144,7 +144,8 @@ export function applyDisclosure(assembly: PromptAssembly, disclosure: Disclosure
  */
 export function withManifest<T extends PromptPresentation>(assembly: T, manifest: string): T {
   if (manifest === '') return assembly
-  return { ...assembly, contexts: [...assembly.contexts, { name: MANIFEST_CONTEXT, text: manifest }] } as T
+  const contexts = assembly.contexts.filter(context => context.name !== MANIFEST_CONTEXT)
+  return { ...assembly, contexts: [...contexts, { name: MANIFEST_CONTEXT, text: manifest }] } as T
 }
 
 function schemaOf(entry: CatalogEntry): ToolSchema {

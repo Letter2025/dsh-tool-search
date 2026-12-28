@@ -1,7 +1,15 @@
 import type { Context } from '@deepseek-ai/cordis'
 // dsh-llm 0.1.2 renamed the call-id brand `CallId` -> `ToolCallId`.
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { defineTool, type ToolBatchInput, type ToolBatchResult, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import {
+  defineTool,
+  type ToolBatchInput,
+  type ToolBatchResult,
+  type ToolExecutionFailure,
+  type ToolExecutionResult,
+  type ToolExecutionSuccess,
+  type ToolRunContext,
+} from '@deepseek-ai/dsh-tools'
 import type { SearchOutcome, WarmMode } from './types.ts'
 
 /** The three bridge tool names; always eager and never callable through `tool_call`. */
@@ -30,6 +38,9 @@ export interface BridgeDeps {
   expose<T>(agent: ToolRunContext['agent'], run: () => Promise<T>): Promise<T>
 }
 
+type Content = ToolExecutionFailure['content']
+type Meta = Exclude<ToolExecutionSuccess['meta'], undefined>
+
 function textRender(_args: unknown, value: unknown): { type: 'text'; text: string }[] {
   return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }]
 }
@@ -39,7 +50,34 @@ function errorMessage(error: unknown): string {
   return String(error)
 }
 
-type ToolOutcome = { isError?: boolean; error?: unknown; value?: unknown }
+/** The JSON envelope `tool_call` hands the model; it mirrors the real result. */
+interface BridgeEnvelope {
+  readonly content?: Content
+  readonly meta?: Meta
+}
+
+function parseEnvelope(value: unknown): BridgeEnvelope {
+  if (typeof value !== 'string') return {}
+  try {
+    const parsed = JSON.parse(value) as unknown
+    if (parsed === null || typeof parsed !== 'object') return {}
+    return parsed as BridgeEnvelope
+  } catch {
+    // A non-envelope value cannot happen through `tool_call`; render it as
+    // plain text instead of hiding the result.
+    return {}
+  }
+}
+
+/** Project the nested result's model-facing content onto the bridge result. */
+function bridgeRender(args: unknown, value: unknown): Content {
+  return parseEnvelope(value).content ?? textRender(args, value)
+}
+
+/** Carry the nested result's replayable presentation metadata. */
+function bridgeMeta(_args: unknown, value: unknown): Meta {
+  return parseEnvelope(value).meta ?? null
+}
 
 /**
  * The one model-ordered result this bridge's single-call batch produced.
@@ -47,19 +85,36 @@ type ToolOutcome = { isError?: boolean; error?: unknown; value?: unknown }
  * @param callId - the id this bridge assigned to its call.
  * @returns that call's outcome, or undefined when the batch omitted it.
  */
-function outcomeOf(batch: ToolBatchResult, callId: ReturnType<typeof ToolCallId>): ToolOutcome | undefined {
-  return batch.results.find(candidate => candidate.callId === callId)?.result as ToolOutcome | undefined
+function outcomeOf(batch: ToolBatchResult, callId: ReturnType<typeof ToolCallId>): ToolExecutionResult | undefined {
+  return batch.results.find(candidate => candidate.callId === callId)?.result
 }
 
 /**
- * Register the three Hermes-style bridge tools. Each returns a JSON string so
- * the model can parse results directly; failures return a JSON `{ error }`
- * instead of throwing, keeping the guidance model-visible.
+ * Register the three Hermes-style bridge tools. `tool_search` and
+ * `tool_describe` return a JSON string; `tool_call` returns a JSON envelope
+ * that mirrors the nested result's content and presentation metadata, while a
+ * failed nested call is replaced by the real failure result at the
+ * `tools/execute` step so the model sees the underlying error rather than a
+ * successful wrapper.
  * @param ctx - the plugin context.
  * @param deps - engine-backed search/describe/dispatch services.
  * @returns the combined disposer for all three registrations.
  */
 export function registerBridgeTools(ctx: Context, deps: BridgeDeps): () => void {
+  // A failed nested dispatch is returned to the bridge as a ToolBatchResult,
+  // but the outer call must itself fail so the model sees the real error and
+  // retry/abort policies can act on it. `tools/execute` runs around the
+  // bridge's own dispatch, keyed by the outer execution token.
+  const failures = new Map<symbol, ToolExecutionFailure>()
+  const observeFailure = ctx.on('tools/execute', async (exec, next) => {
+    if (exec.name !== 'tool_call') return next()
+    try {
+      const result = await next()
+      return result.isError ? result : failures.get(exec.token) ?? result
+    } finally {
+      failures.delete(exec.token)
+    }
+  })
   const disposers = [
     ctx.tools.register(defineTool({
       name: 'tool_search',
@@ -104,19 +159,16 @@ export function registerBridgeTools(ctx: Context, deps: BridgeDeps): () => void 
         name: { type: 'string', required: true },
         arguments: { type: 'object', additionalProperties: true },
       },
-      output: { schema: { type: 'string' }, render: textRender },
+      output: { schema: { type: 'string' }, render: bridgeRender, presentationMeta: bridgeMeta },
       async execute(args: unknown, exec: ToolRunContext): Promise<string> {
         const { name, arguments: toolArgs } = args as { name: string; arguments?: Record<string, unknown> }
         if (deps.ptc(exec.agent)) {
           // A PTC root exposes only its `run_code` entry; program bindings are
           // not entries, so a raw batch call for one fails as UNKNOWN_TOOL.
-          return JSON.stringify({
-            ok: false,
-            error: 'tool_call is not available in PTC mode: call tool_describe("' + name + '") and then invoke await tools.' + name + '({ ... }) from a later program turn',
-          })
+          throw new Error('tool_call is not available in PTC mode: call tool_describe("' + name + '") and then invoke await tools.' + name + '({ ... }) from a later program turn')
         }
         if (!deps.canCall(name, exec.agent)) {
-          return JSON.stringify({ ok: false, error: `tool "${name}" is not callable through tool_call` })
+          throw new Error(`tool "${name}" is not callable through tool_call`)
         }
         try {
           const callId = ToolCallId(`${String(exec.callId)}:tool:${name}`)
@@ -132,19 +184,33 @@ export function registerBridgeTools(ctx: Context, deps: BridgeDeps): () => void 
           }
           const executed = await deps.expose(exec.agent, () => ctx.tools.execute(input))
           const result = outcomeOf(executed, callId)
+          if (result === undefined) throw new Error('tool call returned no result')
           await deps.warm([name], exec.agent)
-          if (result === undefined) return JSON.stringify({ ok: false, error: 'tool call returned no result' })
           if (result.isError) {
-            const failure = result.error as { message?: unknown } | undefined
-            const detail = failure?.message !== undefined ? String(failure.message) : 'tool call failed'
-            return JSON.stringify({ ok: false, error: detail })
+            failures.set(exec.token, result)
+            return JSON.stringify({
+              ok: false,
+              error: result.error.message,
+              content: result.content,
+              meta: result.meta ?? null,
+            })
           }
-          return JSON.stringify({ ok: true, value: result.value })
+          for (const context of result.additionalContexts ?? []) exec.deferContext(context)
+          if (result.concludesTurn) exec.concludeTurn()
+          return JSON.stringify({
+            ok: true,
+            value: result.value,
+            content: result.content,
+            meta: result.meta ?? null,
+          })
         } catch (error) {
-          return JSON.stringify({ ok: false, error: errorMessage(error) })
+          throw new Error(errorMessage(error))
         }
       },
     })),
   ]
-  return () => { for (const dispose of disposers) dispose() }
+  return () => {
+    observeFailure()
+    for (const dispose of disposers) dispose()
+  }
 }

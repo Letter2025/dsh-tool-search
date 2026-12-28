@@ -567,10 +567,11 @@ export class ToolSearchEngine {
    *
    * An installed restriction narrows every scoped read, so a remount that runs
    * while the prior restriction is still installed reads only the visible
-   * subset. Known rows are therefore refreshed from the scoped read, falling
-   * back to the unscoped listing (which restrictions and per-agent availability
-   * do not filter), and new scoped rows are appended. A row absent from both
-   * listings was unregistered or withdrawn from this agent and is dropped.
+   * subset. Known rows are therefore refreshed from the scoped read; a row
+   * hidden only by this engine's own denial falls back to the unscoped listing,
+   * while new scoped rows are appended. A row hidden by an upstream restriction
+   * and no longer visible is dropped instead of resurrected from the unscoped
+   * listing.
    * @param agent - the scope to read, or undefined for the global view.
    * @param groups - configured groups used to annotate each row.
    * @param known - rows already captured for this agent, if any.
@@ -584,6 +585,7 @@ export class ToolSearchEngine {
     const scoped = snapshotCatalog(this.ctx.tools.getAll(agent), groups).filter(row => row.name !== PTC_TRANSPORT_TOOL)
     if (known === undefined || known.length === 0) return scoped
     const visible = new Map(scoped.map(row => [row.name, row]))
+    const ownDeny = new Set(agent !== undefined ? this.mounts.get(agent)?.deny ?? [] : [])
     const globalRows = new Map(
       snapshotCatalog(this.ctx.tools.getAll(), groups)
         .filter(row => row.name !== PTC_TRANSPORT_TOOL)
@@ -593,11 +595,10 @@ export class ToolSearchEngine {
     const seen = new Set<string>()
     for (const row of known) {
       if (seen.has(row.name)) continue
-      // A tool held back by the AgentToolRegistry's per-agent availability
-      // still appears in the unscoped listing (which cannot tell agents apart);
-      // keeping it means the catalog can outlive a withdrawal until the next
-      // registry read, which is preferable to losing a restricted row.
-      const fresh = visible.get(row.name) ?? globalRows.get(row.name)
+      // Only this engine's own denial explains an absent known row. A row the
+      // unscoped listing carries but the scoped one omits because another
+      // restriction or per-agent availability hid it must not come back.
+      const fresh = visible.get(row.name) ?? (ownDeny.has(row.name) ? globalRows.get(row.name) : undefined)
       if (fresh === undefined) continue
       seen.add(row.name)
       merged.push(fresh)

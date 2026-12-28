@@ -64,6 +64,29 @@ describe('rerank', () => {
     }))
     expect(await rerank(MATCHER, 'q', ['a'], 5000)).toEqual([])
   })
+
+  it('rejects a malformed rerank response without a results array', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ results: null }),
+    }))
+    await expect(rerank(MATCHER, 'q', ['a'], 5000)).rejects.toThrow(/malformed rerank response/)
+  })
+
+  it('drops non-integer indexes and non-finite scores', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        results: [
+          { index: 1.5, relevance_score: 1 },
+          { index: '2', relevance_score: 1 },
+          { index: 2, relevance_score: 'bad' },
+          { index: 0, relevance_score: 0.5 },
+        ],
+      }),
+    }))
+    expect(await rerank(MATCHER, 'q', ['a', 'b', 'c'], 5000)).toEqual([{ index: 0, score: 0.5 }])
+  })
 })
 
 describe('searchCatalog', () => {
@@ -80,6 +103,20 @@ describe('searchCatalog', () => {
 
   it('returns [] for an empty catalog', async () => {
     expect(await searchCatalog(MATCHER, 'q', [], 5, 5000)).toEqual([])
+  })
+
+  it('keeps the first entry per tool name when the catalog repeats a name', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ results: [{ index: 0, relevance_score: 0.9 }, { index: 1, relevance_score: 0.8 }] }),
+    }))
+    const duplicates: CatalogEntry[] = [
+      { ...entries[0]!, description: 'first copy' },
+      { ...entries[0]!, description: 'second copy' },
+    ]
+    const matches = await searchCatalog(MATCHER, 'git', duplicates, 5, 5000)
+    expect(matches).toHaveLength(1)
+    expect(matches[0]).toMatchObject({ name: 'git_status', description: 'first copy' })
   })
 })
 
@@ -102,5 +139,25 @@ describe('keywordSearch', () => {
 
   it('returns [] for an empty catalog', () => {
     expect(keywordSearch('q', [], 5)).toEqual([])
+  })
+
+  it('matches Chinese queries through synonyms and group names', () => {
+    const localized: CatalogEntry[] = [
+      { name: 'take_screenshot', description: 'capture the screen', parameters: {}, group: 'ui' },
+      { name: 'repo_sync', description: 'sync the git tree', parameters: {}, group: 'git' },
+      { name: 'track_issue', description: 'track a bug', parameters: {}, group: 'project' },
+    ]
+    expect(keywordSearch('截图', localized, 10).map(match => match.name)).toContain('take_screenshot')
+    expect(keywordSearch('仓库', localized, 10).map(match => match.name)).toContain('repo_sync')
+    expect(keywordSearch('问题', localized, 10).map(match => match.name)).toContain('track_issue')
+  })
+
+  it('scores a group-name match above a description-only match', () => {
+    const graded: CatalogEntry[] = [
+      { name: 'deploy_tool', description: 'ships releases', parameters: {}, group: 'release' },
+      { name: 'misc_tool', description: 'mentions deploy in prose', parameters: {}, group: 'other' },
+    ]
+    const matches = keywordSearch('deploy', graded, 10)
+    expect(matches.map(match => match.name)).toEqual(['deploy_tool', 'misc_tool'])
   })
 })
