@@ -104,6 +104,7 @@ describe('install-time compatibility declaration', () => {
 
   it('accepts the harness lines the plugin supports', () => {
     const range = manifest.engines?.dsh ?? ''
+    expect(satisfiesCarets('0.4.0-rc.1', range)).toBe(true)
     expect(satisfiesCarets('0.4.0-alpha.1', range)).toBe(true)
     expect(satisfiesCarets('0.3.0-rc.4', range)).toBe(true)
     expect(satisfiesCarets('0.3.0-rc.3', range)).toBe(true)
@@ -126,5 +127,6 @@ describe('install-time compatibility declaration', () => {
     const stale = manifest.peerDependencies?.['@deepseek-ai/dsh-tool-executor-ptc'] ?? ''
     expect(stale).not.toBe('')
     expect(stale).not.toContain('0.3.')
+    expect(stale).not.toContain('0.4.')
   })
 })
