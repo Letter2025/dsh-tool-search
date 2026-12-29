@@ -57,20 +57,20 @@ export function apply(ctx: Context, config: ToolSearchConfig): ToolSearchEngine 
   // Declarations come from the host's per-agent provider, so the surface is
   // narrowed on each agent's own scope and rebuilt whenever that scope's tools
   // or the plugin's warm set change.
-  const mount = (agent: Agent): void => {
-    void engine.mountAgent(agent).catch((error: unknown) => {
-      ctx.logger.warn(`dsh-tool-search: could not mount agent tools: ${error instanceof Error ? error.message : String(error)}`)
-    })
-  }
-  ctx.on('agent/created', ({ agent }) => {
-    mount(agent)
-    return undefined
-  }, { global: true })
+  // Return the mount Promise so Cordis `serial` awaits it before the first
+  // ToolStep.capture, instead of racing with the first request.
+  const mount = (agent: Agent): Promise<void> => engine.mountAgent(agent).catch((error: unknown) => {
+    ctx.logger.warn(`dsh-tool-search: could not mount agent tools: ${error instanceof Error ? error.message : String(error)}`)
+  })
+  ctx.on('agent/created', ({ agent }) => mount(agent), { global: true })
   ctx.on('agent/disposed', ({ agent }) => { engine.unmountAgent(agent) }, { global: true })
   // A restriction lives on the Agent's scope, not on this plugin's: yield the
   // engine's cleanup so an unload cannot leave every Agent narrowed.
   ctx.effect(() => () => { engine.dispose() })
   ctx.on('tools/change', () => {
+    // Fold late global registrations synchronously before the next capture,
+    // then coalesce the normal asynchronous refresh.
+    engine.absorbLateTools()
     void engine.refreshAgents().catch(() => undefined)
   })
 

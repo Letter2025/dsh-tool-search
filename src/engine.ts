@@ -116,6 +116,8 @@ export class ToolSearchEngine {
    * agent's catalog is only readable here.
    */
   private readonly mountedRows = new Map<Agent, CatalogEntry[]>()
+  /** Resolved runtime config per agent, used to fold late global registrations. */
+  private readonly mountedConfigs = new Map<Agent, RuntimeFileConfig>()
   /**
    * Mounted agents whose catalog lives in the generated `tools:sdk` section.
    * A strict `ptc` root exposes only the `run_code` entry through `ctx.tools`,
@@ -267,6 +269,15 @@ export class ToolSearchEngine {
     // place the declared program bindings can be read.
     const ptcScope = ptc ? agent : undefined
     if (ptcScope !== undefined) this.live.add(ptcScope)
+    // Late-granted or hot-reloaded scopes may not be in mountedRows yet;
+    // re-mount before deciding so the restriction lands in this step.
+    if (agent !== undefined && ptcScope === undefined && !this.ptcAgents.has(agent) && this.catalogStale(agent)) {
+      try {
+        await this.remount(agent)
+      } catch (error) {
+        this.ctx.logger.warn(`dsh-tool-search: could not refresh agent tools: ${errorMessage(error)}`)
+      }
+    }
     // A scope the plugin did not mount keeps the surface the host built for it:
     // no restriction is installed there, so a manifest would list tools the
     // model can already call directly.
@@ -559,6 +570,62 @@ export class ToolSearchEngine {
   }
 
   /**
+   * Whether a native agent's live scoped view contradicts `mountedRows - deny`.
+   * A missing snapshot also counts as stale, lazily mounting agents that predate
+   * a plugin hot reload.
+   */
+  private catalogStale(agent: Agent): boolean {
+    if (this.ptcAgents.has(agent)) return false
+    const rows = this.mountedRows.get(agent)
+    if (rows === undefined) return true
+    const denied = new Set(this.mounts.get(agent)?.deny ?? [])
+    const liveNames = new Set(
+      this.ctx.tools.getAll(agent).map(tool => tool.name).filter(name => name !== PTC_TRANSPORT_TOOL),
+    )
+    let expected = 0
+    for (const row of rows) {
+      if (denied.has(row.name)) continue
+      expected += 1
+      if (!liveNames.has(row.name)) return true
+    }
+    return liveNames.size !== expected
+  }
+
+  /**
+   * Fold globally registered tools that arrived after an agent's mount snapshot.
+   * Called synchronously from `tools/change` without lifting the restriction, so
+   * it cannot lose the race against `ToolStep.capture` or leak the full catalog.
+   */
+  absorbLateTools(only?: Agent): void {
+    if (this.quiet > 0 || this.disposed) return
+    const agents = only !== undefined ? [only] : [...this.mountedRows.keys()]
+    for (const agent of agents) {
+      if (!this.live.has(agent) || this.ptcAgents.has(agent) || this.exposed.has(agent)) continue
+      const mount = this.mounts.get(agent)
+      const rows = this.mountedRows.get(agent)
+      if (mount === undefined || rows === undefined) continue
+      const known = new Set(rows.map(row => row.name))
+      const fresh = this.ctx.tools.getAll(agent)
+        .filter(tool => !known.has(tool.name) && tool.name !== PTC_TRANSPORT_TOOL)
+      if (fresh.length === 0) continue
+      const config = this.mountedConfigs.get(agent)
+      const eager = new Set([
+        ...this.config.core,
+        ...(config?.core ?? []),
+        ...FORCED_EAGER,
+        ...this.warmNamesFor(agent),
+      ])
+      rows.push(...snapshotCatalog(fresh, config?.groups ?? []))
+      const globalNames = new Set(this.ctx.tools.getAll().map(tool => tool.name))
+      const deferred = fresh
+        .filter(tool => !eager.has(tool.name) && globalNames.has(tool.name))
+        .map(tool => tool.name)
+      if (deferred.length === 0) continue
+      this.restoreRestriction(agent, [...new Set([...mount.deny, ...deferred])])
+    }
+  }
+
+  /**
    * Snapshot one scope's catalog, leaving the host's PTC program entry out.
    * A strict `ptc` root answers `ctx.tools` with its `run_code` transport
    * alone; that entry is the model's direct-call surface, not a deferred tool
@@ -645,6 +712,7 @@ export class ToolSearchEngine {
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
     if (this.disposed || !this.live.has(agent)) return
     const groups = runtime.config.groups ?? []
+    this.mountedConfigs.set(agent, runtime.config)
     // A strict `ptc` agent keeps the catalog captured from its SDK section: the
     // root never reports the bindings, so re-reading would erase the catalog and
     // drop the restriction with it.
@@ -659,6 +727,7 @@ export class ToolSearchEngine {
       return
     }
     this.installRestriction(agent, rows, decision.allowed, this.ptcAgents.has(agent))
+    this.absorbLateTools(agent)
   }
 
   /**
@@ -746,6 +815,7 @@ export class ToolSearchEngine {
    */
   dispose(): void {
     this.disposed = true
+    this.mountedConfigs.clear()
     for (const agent of [...this.mounts.keys()]) this.clearRestriction(agent)
     this.mountedRows.clear()
     this.ptcAgents.clear()
