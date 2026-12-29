@@ -116,6 +116,14 @@ export class ToolSearchEngine {
    * agent's catalog is only readable here.
    */
   private readonly mountedRows = new Map<Agent, CatalogEntry[]>()
+  /** The resolved runtime config last used to mount each agent, for late-catalog updates. */
+  private readonly mountedConfigs = new Map<Agent, RuntimeFileConfig>()
+  /**
+   * The deny list this engine wants installed on each agent. It is kept apart
+   * from `mounts` so a dispatch that lifts the restriction still leaves a
+   * desired deny list to extend or restore when the dispatch settles.
+   */
+  private readonly desiredDeny = new Map<Agent, readonly string[]>()
   /**
    * Mounted agents whose catalog lives in the generated `tools:sdk` section.
    * A strict `ptc` root exposes only the `run_code` entry through `ctx.tools`,
@@ -151,6 +159,8 @@ export class ToolSearchEngine {
   private refreshQueued = false
   /** Set by `dispose()`; queued work stops touching agent scopes. */
   private disposed = false
+  /** Agents disposed while plugin state still held them; never remount these from assembly. */
+  private readonly unmounted = new WeakSet<Agent>()
 
   constructor(
     private readonly ctx: Context,
@@ -165,6 +175,7 @@ export class ToolSearchEngine {
    */
   async mountAgent(agent: Agent): Promise<void> {
     if (this.disposed) return
+    this.unmounted.delete(agent)
     this.live.add(agent)
     await this.remount(agent)
   }
@@ -174,9 +185,12 @@ export class ToolSearchEngine {
    * @param agent - the disposed agent.
    */
   unmountAgent(agent: Agent): void {
+    this.unmounted.add(agent)
     this.live.delete(agent)
     this.exposed.delete(agent)
     this.exposedDirty.delete(agent)
+    this.desiredDeny.delete(agent)
+    this.mountedConfigs.delete(agent)
     this.clearRestriction(agent)
     this.mountedRows.delete(agent)
     this.ptcAgents.delete(agent)
@@ -267,6 +281,27 @@ export class ToolSearchEngine {
     // place the declared program bindings can be read.
     const ptcScope = ptc ? agent : undefined
     if (ptcScope !== undefined) this.live.add(ptcScope)
+    // An agent that existed before this plugin loaded (or that a hot reload
+    // did not mount) can reach its first assembly without a restriction. Its
+    // scoped catalog is a valid snapshot, so mount it here before the surface
+    // is built; otherwise the host's full declaration list leaks through.
+    if (
+      agent !== undefined
+      && ptcScope === undefined
+      && !this.ptcAgents.has(agent)
+      && !this.unmounted.has(agent)
+      && this.isMountable(agent)
+      && this.catalogStale(agent)
+    ) {
+      this.live.add(agent)
+      // `assembleNow` already holds this agent's lane; call the lane-local
+      // remount directly so it cannot wait on itself.
+      try {
+        await this.remountNow(agent)
+      } catch (error: unknown) {
+        this.ctx.logger.warn(`dsh-tool-search: could not mount agent tools: ${errorMessage(error)}`)
+      }
+    }
     // A scope the plugin did not mount keeps the surface the host built for it:
     // no restriction is installed there, so a manifest would list tools the
     // model can already call directly.
@@ -282,7 +317,7 @@ export class ToolSearchEngine {
     const decision = await this.decide(agent, entries, runtime.config, transport, ptc ? PTC_MANIFEST_HEADER : undefined)
     if (this.disposed || (tracked && (agent === undefined || !this.live.has(agent)))) return assembly
     if (decision === undefined) {
-      this.clearRestriction(agent)
+      this.dropRestriction(agent)
       return assembly
     }
     this.installRestriction(agent, entries, decision.allowed, ptcScope !== undefined)
@@ -397,24 +432,20 @@ export class ToolSearchEngine {
       if (depth <= 1) {
         this.exposed.delete(agent)
         const dirty = this.exposedDirty.delete(agent)
-        // A remount or assembly that ran during the dispatch skipped installing
-        // its restriction while the agent was exposed. Restore the lifted one,
-        // then re-read the directory if it changed meanwhile so a tool that
-        // arrived during the dispatch is not left outside the deny set.
+        // A remount, assembly, or late tool registration that ran during the
+        // dispatch updated the desired denial while installation was deferred.
+        // Absorb late tools, then install that list, refreshing first when a
+        // remount ran so tools removed meanwhile also leave the restriction.
         if (!this.disposed && this.live.has(agent)) {
+          this.absorbLateTools(agent)
           if (dirty) {
-            let refreshed = true
             try {
               await this.refreshAgents()
             } catch {
-              refreshed = false
+              // `applyDesired` below restores the last known list.
             }
-            if (!refreshed && !this.disposed && this.live.has(agent) && !this.mounts.has(agent)) {
-              this.restoreRestriction(agent, mount.deny)
-            }
-          } else if (!this.mounts.has(agent)) {
-            this.restoreRestriction(agent, mount.deny)
           }
+          this.applyDesired(agent)
         }
       } else {
         this.exposed.set(agent, depth - 1)
@@ -438,13 +469,15 @@ export class ToolSearchEngine {
     if (rows === undefined) return
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
     if (this.disposed || !this.live.has(agent)) return
+    this.mountedConfigs.set(agent, runtime.config)
     const decision = await this.decide(agent, rows, runtime.config)
     if (this.disposed || !this.live.has(agent)) return
     if (decision === undefined) {
-      this.clearRestriction(agent)
+      this.dropRestriction(agent)
       return
     }
     this.installRestriction(agent, rows, decision.allowed, this.ptcAgents.has(agent))
+    this.absorbLateTools(agent)
   }
 
   /**
@@ -585,7 +618,9 @@ export class ToolSearchEngine {
     const scoped = snapshotCatalog(this.ctx.tools.getAll(agent), groups).filter(row => row.name !== PTC_TRANSPORT_TOOL)
     if (known === undefined || known.length === 0) return scoped
     const visible = new Map(scoped.map(row => [row.name, row]))
-    const ownDeny = new Set(agent !== undefined ? this.mounts.get(agent)?.deny ?? [] : [])
+    const ownDeny = new Set(agent !== undefined
+      ? [...(this.mounts.get(agent)?.deny ?? []), ...(this.desiredDeny.get(agent) ?? [])]
+      : [])
     const globalRows = new Map(
       snapshotCatalog(this.ctx.tools.getAll(), groups)
         .filter(row => row.name !== PTC_TRANSPORT_TOOL)
@@ -644,6 +679,7 @@ export class ToolSearchEngine {
     if (this.disposed || !this.live.has(agent)) return
     const runtime = await this.store.resolve(this.config.configScope, cwdOf(agent))
     if (this.disposed || !this.live.has(agent)) return
+    this.mountedConfigs.set(agent, runtime.config)
     const groups = runtime.config.groups ?? []
     // A strict `ptc` agent keeps the catalog captured from its SDK section: the
     // root never reports the bindings, so re-reading would erase the catalog and
@@ -655,10 +691,14 @@ export class ToolSearchEngine {
     const decision = await this.decide(agent, rows, runtime.config)
     if (this.disposed || !this.live.has(agent)) return
     if (decision === undefined) {
-      this.clearRestriction(agent)
+      this.dropRestriction(agent)
       return
     }
     this.installRestriction(agent, rows, decision.allowed, this.ptcAgents.has(agent))
+    // A tool registered or added to this agent's scope while the catalog was
+    // being decided cannot wait for another `tools/change` (per-agent
+    // registries do not emit one); fold it in before this mount settles.
+    this.absorbLateTools(agent)
   }
 
   /**
@@ -721,21 +761,129 @@ export class ToolSearchEngine {
       agent === undefined
       || this.disposed
       || !this.live.has(agent)
-      || this.exposed.has(agent)
       || !this.mountedRows.has(agent)
     ) return
-    const global = new Set(this.ctx.tools.getAll().map(tool => tool.name))
-    // A strict `ptc` root reports only the transport, so its bindings never
-    // reach the global listing; every name in that catalog is a registration.
-    const deny = rows
-      .filter(entry => !allowed.has(entry.name) && entry.name !== PTC_TRANSPORT_TOOL && (ptc || global.has(entry.name)))
-      .map(entry => entry.name)
+    const deny = this.computeDeny(rows, allowed, ptc)
+    if (deny.length > 0) this.desiredDeny.set(agent, deny)
+    else this.desiredDeny.delete(agent)
+    // A dispatch keeps the scope open until it settles; remember the list and
+    // install it from `withDeferredVisible`'s finally.
+    if (this.exposed.has(agent)) return
     // An assembly runs every step; an unchanged deny set must not churn the
     // registry (each change emits `tools/change` to every listener).
     if (sameNames(this.mounts.get(agent)?.deny, deny)) return
     this.clearRestriction(agent)
     if (deny.length === 0) return
     this.restoreRestriction(agent, deny)
+  }
+
+  /**
+   * The deny list for one catalog and visible set. Only tools registered on
+   * the global registry are denied: a tool another plugin adds to this agent's
+   * own scope belongs to that plugin and stays visible. A strict `ptc` root
+   * reports only the transport, so its bindings never reach the global
+   * listing; every name in that catalog is a registration.
+   */
+  private computeDeny(rows: readonly CatalogEntry[], allowed: ReadonlySet<string>, ptc: boolean): string[] {
+    const global = new Set(this.ctx.tools.getAll().map(tool => tool.name))
+    return rows
+      .filter(entry => !allowed.has(entry.name) && entry.name !== PTC_TRANSPORT_TOOL && (ptc || global.has(entry.name)))
+      .map(entry => entry.name)
+  }
+
+  /**
+   * Whether the agent carries the scoped tool service a restriction needs.
+   * Recording fakes in unit tests do not; they are mounted explicitly.
+   */
+  private isMountable(agent: Agent): boolean {
+    const scope = agent.ctx as { tools?: { restrict?: unknown } } | undefined
+    return typeof scope?.tools?.restrict === 'function'
+  }
+
+  /**
+   * Whether this agent's mounted snapshot no longer matches the live catalog.
+   * A missing snapshot is stale; a visible tool the snapshot lacks, a row the
+   * host now hides (upstream restriction), or a desired deny list that failed
+   * to install all count as drift.
+   */
+  private catalogStale(agent: Agent): boolean {
+    if (this.ptcAgents.has(agent)) return false
+    const rows = this.mountedRows.get(agent)
+    if (rows === undefined) return true
+    const exposed = this.exposed.has(agent)
+    const mount = this.mounts.get(agent)
+    const wanted = this.desiredDeny.get(agent) ?? []
+    if (!exposed && mount === undefined && wanted.length > 0) return true
+    const denied = new Set(exposed ? [] : mount?.deny ?? wanted)
+    // A mounted restriction narrows `ctx.tools.getAll(agent)`, so only names
+    // outside the desired denial can evidence drift. Filtering the denied
+    // names also keeps recording fakes (whose scoped read is not filtered)
+    // from reporting the same denial as drift on every assembly.
+    const liveNames = new Set(
+      this.ctx.tools.getAll(agent)
+        .map(tool => tool.name)
+        .filter(name => name !== PTC_TRANSPORT_TOOL && !denied.has(name)),
+    )
+    let expected = 0
+    for (const row of rows) {
+      if (denied.has(row.name)) continue
+      expected += 1
+      if (!liveNames.has(row.name)) return true
+    }
+    return liveNames.size !== expected
+  }
+
+  /**
+   * Fold tools that appeared after the last snapshot into every mounted (or
+   * one specified) agent's catalog and desired deny list. Per-agent registries
+   * (`AgentToolRegistry.set`) add tools without emitting `tools/change`, so
+   * both the change listener and each assembly use this to catch late joins
+   * without waiting for a refresh that may itself be queued.
+   * @param only - restrict the pass to one agent; omitted scans all mounted agents.
+   */
+  absorbLateTools(only?: Agent): void {
+    if (this.quiet > 0 || this.disposed) return
+    const agents = only !== undefined ? [only] : [...this.mountedRows.keys()]
+    for (const agent of agents) {
+      if (!this.live.has(agent) || this.ptcAgents.has(agent)) continue
+      const rows = this.mountedRows.get(agent)
+      if (rows === undefined) continue
+      if (!this.mounts.has(agent) && !this.desiredDeny.has(agent)) continue
+      const known = new Set(rows.map(row => row.name))
+      const fresh = this.ctx.tools.getAll(agent)
+        .filter(tool => tool.name !== PTC_TRANSPORT_TOOL && !known.has(tool.name))
+      if (fresh.length === 0) continue
+      const config = this.mountedConfigs.get(agent)
+      const merged = this.catalogSnapshot(agent, config?.groups ?? [], rows)
+      this.mountedRows.set(agent, merged)
+      const eager = new Set<string>([
+        ...this.config.core,
+        ...(config?.core ?? []),
+        ...FORCED_EAGER,
+        ...this.warmNamesFor(agent),
+      ])
+      const deny = this.computeDeny(merged, eager, false)
+      if (deny.length > 0) this.desiredDeny.set(agent, deny)
+      else this.desiredDeny.delete(agent)
+      this.applyDesired(agent)
+    }
+  }
+
+  /** Install the desired deny list unless the scope is exposed or already matches. */
+  private applyDesired(agent: Agent): void {
+    if (this.disposed || !this.live.has(agent) || this.exposed.has(agent) || !this.mountedRows.has(agent)) return
+    const deny = this.desiredDeny.get(agent) ?? []
+    if (sameNames(this.mounts.get(agent)?.deny, deny)) return
+    this.clearRestriction(agent)
+    if (deny.length === 0) return
+    this.restoreRestriction(agent, deny)
+  }
+
+  /** Forget the desired restriction for an agent and lift any installed one. */
+  private dropRestriction(agent: Agent | undefined): void {
+    if (agent === undefined) return
+    this.desiredDeny.delete(agent)
+    this.clearRestriction(agent)
   }
 
   /**
@@ -747,6 +895,8 @@ export class ToolSearchEngine {
   dispose(): void {
     this.disposed = true
     for (const agent of [...this.mounts.keys()]) this.clearRestriction(agent)
+    this.desiredDeny.clear()
+    this.mountedConfigs.clear()
     this.mountedRows.clear()
     this.ptcAgents.clear()
     this.exposed.clear()

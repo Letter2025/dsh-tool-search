@@ -175,6 +175,7 @@ preload 开启 → 记警告并保持不激活（不 fail-loud，因配置可由
 | 隐藏的工具永远找不到 | warm 机制：搜/查/调过的工具自动注入可见集 |
 | 一次搜索把刚用过的工具挤掉 | `tool_search` 只填空 warm 位、不淘汰；describe/call/preload 才按 LRU 淘汰 |
 | 同会话连续 `tools/change` / 装配重入时限制被清掉、目录缩水成当前可见集（issue #15：工具数 44→315 持续 13 步、manifest 反转） | 同一 Agent 的 remount/assemble/syncWarm 走串行 lane；`refreshAgents` single-flight + 合并队列；目录快照 = 已知行 ∪ scoped 视图 ∪ 未加限制清单；安装限制不再先 clear；延迟 `tool_call` 用 `exposed` 计数暂停重装、结束按脏标记重算；`installRestriction` 统一守卫 disposed/live/exposed |
+| 重启/恢复会话后首轮暴露完整目录（issue #12：203–210 个工具、未折叠） | `agent/created` 挂载返回 Promise 等宿主 await；`assembleNow` 发现目录快照与可见工具不一致或客户端未挂载时在装配内 remount；`absorbLateTools` 在 `tools/change` 与装配/延迟披露收尾同步并入晚注册工具，延迟期间只更新期望限制不改实际限制；`catalogSnapshot` 计入 `desiredDeny` |
 | 配置改了不生效 | mtime 热重载 + 写入时主动失效 |
 | dsh 0.2.1-rc.3 上插件整体不加载 / 表改写失效 | 渲染器惰性解析（`dsh-tool-executor-ptc` → `dsh-tools` → `{}`）；`assembly.tools` 不存在时只改 `tools:sdk` 与 contexts，绝不读/写表 |
 | dsh 0.2.2-alpha.2 / 0.2.2-rc.1 / 0.2.2-rc.3 / 0.2.2-rc.5 上原生工具声明不再经过本插件 | 原生 schema 由宿主的 `ToolExecutor.describe()` 产出，瀑布只交出 `sections`/`contexts`/`variables`；插件把 `context.toolSet` 传进 `schemas()`/`get()` 保证不披露未准入工具，并只重写 `tools:sdk` 与目录 |
@@ -197,4 +198,5 @@ preload 开启 → 记警告并保持不激活（不 fail-loud，因配置可由
 - v0.1.21：适配 dsh 0.4.0-alpha.1。`tools:sdk` 的 TypeScript 渲染从 `interface ToolArgsMap` 改为 Markdown `Available` 工具区块加签名围栏；插件新增 Markdown 区块的识别、解析与过滤，保留旧接口格式；重渲染时按段文本保留 `function-body` 或非 `function-body` 指令。清单追加 0.4 范围，devDeps 与测试宿主升到 0.4.0-alpha.1
 - v0.1.22：适配 dsh 0.4.0-rc.1（清单：devDeps 所有 `@deepseek-ai/dsh-*` 升到 0.4.0-rc.1，cordis ~4.3.0、schemastery ~3.21.0；peer 与 engines.dsh 追加 `^0.4.0-rc.1` / `~4.3.0` / `~3.21.0`，optional peer `@deepseek-ai/dsh-tool-executor-ptc` 保留旧范围；rc.1 的 `renderToolsSdk` 签名仍为 `(schemas, programFormat)`，`tools:sdk` 仍为 Markdown `Available` 区块加签名围栏，与 alpha.1 一致，插件无需再改渲染逻辑；rc.1 相对 alpha.1 的接缝变化仅 `declare module` 改为指向 `@deepseek-ai/dsh-llm/types`、PTC 移除 Python 渲染导出，插件不受影响；同样删锁文件与 `node_modules` 后重装）
 - v0.1.23：合入上游 PR #9（可选 `matcher.instruction`，origin/main 的 `1336f1a`）与 PR #3 的安全修复（origin `1660804`/`a15af46`/`2a7e8e8` 的移植子集）：`tool_call` 保留底层结果的内容/展示元数据/延迟上下文/结束轮次，并把失败以真实失败结果返回（`tools/execute` 观察器按 `exec.token` 配对）；rerank 拒绝畸形根与非法 index/score；目录按名去重；`Intl.Segmenter` 中文分词与中英同义词；`withManifest` 去重；`catalogSnapshot` 仅对自身限制隐藏的 known 行回退全局清单
+- v0.1.24：修复 issue #12（重启/恢复会话首轮暴露完整目录）：`agent/created` 监听返回挂载 Promise 阻塞首轮装配；`assembleNow` 检测目录快照与当前可见工具不一致（含未挂载 Agent）时在装配内 remount；`tools/change` 同步调用 `absorbLateTools` 吸收晚注册全局工具，按 Agent 增删则在下一次装配/收尾吸收；延迟披露期间只更新期望限制、不安装限制，执行结束后统一 `applyDesired`；`catalogSnapshot` 将 `desiredDeny` 纳入自身 deny 判定；新增 6 个首轮回归测试
 - v0.2.0：`tools/change` 目录缓存、更多 rerank 端点兼容、web UI 状态显示

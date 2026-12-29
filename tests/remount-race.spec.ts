@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
@@ -63,6 +64,18 @@ function filler(index: number) {
   })
 }
 
+function gatedTool() {
+  return defineTool({
+    name: 'web_gated',
+    description: 'gated web tool',
+    parameters: {},
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+    async execute() {
+      return 'ok'
+    },
+  })
+}
+
 interface NativeHost {
   readonly ctx: Context
   readonly engine: ToolSearchEngine
@@ -81,7 +94,10 @@ interface NativeHost {
  * restriction actually filters `ctx.tools.getAll(agent)`, like a running
  * session rather than the fake recording agents in `engine.spec.ts`.
  */
-async function nativeHost(cfg: ToolSearchConfig = baseConfig()): Promise<NativeHost> {
+async function nativeHost(
+  cfg: ToolSearchConfig = baseConfig(),
+  options: { mount?: boolean } = {},
+): Promise<NativeHost> {
   const ctx = new Context()
   await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
@@ -121,7 +137,7 @@ async function nativeHost(cfg: ToolSearchConfig = baseConfig()): Promise<NativeH
     { inject: ['tools', 'systemPrompt'] },
   ))
   ;(agent as unknown as { ctx: Context }).ctx = scope.ctx
-  await engine.mountAgent(agent)
+  if (options.mount !== false) await engine.mountAgent(agent)
 
   const visible = (): string[] => ctx.tools.getAll(agent).map(tool => tool.name)
   const catalog = (): string[] =>
@@ -280,6 +296,140 @@ describe('remount race (issue #15)', () => {
       expect(host.catalog()).not.toContain('filler_21')
       expect(host.catalog()).toEqual(expect.arrayContaining([echoTool.name, 'filler_01', 'filler_22']))
       expect(host.visible()).toEqual(baseline)
+    } finally {
+      host.dispose()
+    }
+  })
+})
+
+describe('first-turn catalog (issue #12)', () => {
+  it('awaits the agent/created mount before the first assembly can see a full catalog', async () => {
+    const host = await nativeHost(baseConfig(), { mount: false })
+    const realResolve = RuntimeConfigStore.prototype.resolve
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let delayed = false
+    const spy = vi.spyOn(RuntimeConfigStore.prototype, 'resolve').mockImplementation(async function (
+      this: RuntimeConfigStore,
+      ...args: Parameters<RuntimeConfigStore['resolve']>
+    ) {
+      if (!delayed) {
+        delayed = true
+        await gate
+      }
+      return realResolve.apply(this, args)
+    })
+    try {
+      let createdSettled = false
+      const created = host.ctx.serial('agent/created', { agent: host.agent, source: 'resume' })
+        .then(() => { createdSettled = true })
+      await waitFor(() => delayed)
+      // The mount is held at its first config read: tools are still wide open.
+      expect(host.visible()).toContain('filler_01')
+      const assembling = host.ctx.systemPrompt.assemble({ scope: host.agent })
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(createdSettled).toBe(false)
+      release()
+      const [, assembly] = await Promise.all([created, assembling])
+      expect(host.visible()).not.toContain('filler_01')
+      expect(host.visible()).not.toContain('filler_12')
+      expect(host.visible()).toContain('tool_search')
+      const manifest = host.manifest(assembly)
+      expect(manifest).toContain('filler_01')
+      expect(manifest).toContain('filler_12')
+    } finally {
+      spy.mockRestore()
+      host.dispose()
+    }
+  })
+
+  it('mounts an agent that missed agent/created on its first assembly', async () => {
+    const host = await nativeHost(baseConfig(), { mount: false })
+    try {
+      expect(host.visible()).toContain('filler_01')
+      const assembly = await host.engine.assemble({ sections: [], contexts: [], variables: {} }, host.agent)
+      expect(host.visible()).not.toContain('filler_01')
+      expect(host.visible()).not.toContain('filler_12')
+      expect(host.visible()).toContain('tool_search')
+      expect(host.engine.knowsTool('echo_test', host.agent)).toBe(true)
+      expect(host.manifest(assembly)).toContain('filler_01')
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('folds a per-agent tool added without tools/change into the next assembly', async () => {
+    const host = await nativeHost()
+    const registry = new AgentToolRegistry()
+    const lateTool = gatedTool()
+    registry.register(lateTool)
+    host.ctx.tools.include(registry)
+    try {
+      await host.engine.refreshAgents()
+      const baseline = host.visible()
+      expect(baseline).not.toContain('web_gated')
+      registry.set(host.agent, [lateTool.name])
+      // `set` emits no tools/change, and the installed restriction does not deny
+      // the new name yet, so the next assembly has to detect and close the gap.
+      expect(host.visible()).toContain('web_gated')
+      const assembly = await host.engine.assemble({ sections: [], contexts: [], variables: {} }, host.agent)
+      expect(host.visible()).toEqual(baseline)
+      expect(host.engine.knowsTool('web_gated', host.agent)).toBe(true)
+      expect(host.manifest(assembly)).toContain('web_gated')
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('drops a warm tool its agent registry stops adding on the next assembly', async () => {
+    const host = await nativeHost()
+    const registry = new AgentToolRegistry()
+    const lateTool = gatedTool()
+    registry.register(lateTool)
+    host.ctx.tools.include(registry)
+    try {
+      registry.set(host.agent, [lateTool.name])
+      await host.engine.assemble({ sections: [], contexts: [], variables: {} }, host.agent)
+      host.engine.warmTools(host.agent, [lateTool.name])
+      await host.engine.syncWarm(host.agent)
+      expect(host.visible()).toContain('web_gated')
+      registry.set(host.agent, [])
+      const assembly = await host.engine.assemble({ sections: [], contexts: [], variables: {} }, host.agent)
+      expect(host.visible()).not.toContain('web_gated')
+      expect(host.engine.knowsTool('web_gated', host.agent)).toBe(false)
+      expect(host.manifest(assembly)).not.toContain('web_gated')
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('absorbs a late global registration synchronously on tools/change', async () => {
+    const host = await nativeHost()
+    try {
+      const baseline = host.visible()
+      host.ctx.tools.register(filler(34))
+      expect(host.engine.knowsTool('filler_34', host.agent)).toBe(true)
+      expect(host.visible()).toEqual(baseline)
+      await host.engine.refreshAgents()
+      expect(host.engine.knowsTool('filler_34', host.agent)).toBe(true)
+      expect(host.visible()).toEqual(baseline)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('absorbs and re-restricts a registration made while deferred tools are exposed', async () => {
+    const host = await nativeHost()
+    try {
+      const baseline = host.visible()
+      let during: string[] = []
+      await host.engine.withDeferredVisible(host.agent, async () => {
+        host.ctx.tools.register(filler(35))
+        during = host.visible()
+      })
+      expect(during).toContain('filler_35')
+      expect(host.visible()).toEqual(baseline)
+      expect(host.engine.knowsTool('filler_35', host.agent)).toBe(true)
     } finally {
       host.dispose()
     }

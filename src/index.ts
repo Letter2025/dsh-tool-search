@@ -57,20 +57,21 @@ export function apply(ctx: Context, config: ToolSearchConfig): ToolSearchEngine 
   // Declarations come from the host's per-agent provider, so the surface is
   // narrowed on each agent's own scope and rebuilt whenever that scope's tools
   // or the plugin's warm set change.
-  const mount = (agent: Agent): void => {
-    void engine.mountAgent(agent).catch((error: unknown) => {
-      ctx.logger.warn(`dsh-tool-search: could not mount agent tools: ${error instanceof Error ? error.message : String(error)}`)
-    })
-  }
-  ctx.on('agent/created', ({ agent }) => {
-    mount(agent)
-    return undefined
-  }, { global: true })
+  const mount = (agent: Agent): Promise<void> => engine.mountAgent(agent).catch((error: unknown) => {
+    ctx.logger.warn(`dsh-tool-search: could not mount agent tools: ${error instanceof Error ? error.message : String(error)}`)
+  })
+  // `agent/created` is serial: returning the mount promise makes creation wait
+  // for the restriction, so the first model step cannot observe the full list.
+  ctx.on('agent/created', ({ agent }) => mount(agent).then(() => undefined), { global: true })
   ctx.on('agent/disposed', ({ agent }) => { engine.unmountAgent(agent) }, { global: true })
   // A restriction lives on the Agent's scope, not on this plugin's: yield the
   // engine's cleanup so an unload cannot leave every Agent narrowed.
   ctx.effect(() => () => { engine.dispose() })
   ctx.on('tools/change', () => {
+    // Per-agent registries add tools without emitting this event, but a global
+    // registration that races an in-flight refresh is absorbed synchronously
+    // before another turn can assemble against a stale snapshot.
+    engine.absorbLateTools()
     void engine.refreshAgents().catch(() => undefined)
   })
 
